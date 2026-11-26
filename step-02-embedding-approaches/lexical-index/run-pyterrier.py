@@ -23,7 +23,7 @@ def main(dataset, output):
     documents = [{"docno": i.doc_id, "text": i.default_text()} for i in ir_dataset.docs_iter()]
 
     with tracking(export_file_path=output / "doc-ir-metadata.yml", export_format=ExportFormat.IR_METADATA):
-        indexer = pt.IterDictIndexer(str((output / "doc-index").resolve()), meta={"docno": 100})
+        indexer = pt.IterDictIndexer(str((output / "index").resolve()), meta={"docno": 100})
         indexer.index(tqdm(documents, "Index docs"))
 
 
