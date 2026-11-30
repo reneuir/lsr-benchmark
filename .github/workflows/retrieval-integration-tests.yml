@@ -46,7 +46,7 @@ jobs:
               --path step-03-retrieval-approaches/${{ matrix.approach }}/ \
               --task lsr-benchmark \
               --dataset tiny-example-20251002_0-training \
-              --command '/index-and-retrieve.py --dataset $inputDataset --embedding $embeddings --output $outputDir' \
+              --command '/index-and-retrieve.py --dataset $inputDataset ${{ matrix.approach == 'lexical/pyterrier-naive' && '--index' || '--embedding' }} $embeddings --output $outputDir' \
               --mount-directory '$embeddings=${{ matrix.approach == 'lexical/pyterrier-naive' && 'lsr-benchmark/reneuir-baselines/pyterrier-lexical-index' || 'lsr-benchmark/lightning-ir/naver-splade-v3-doc' }}' \
               --platform host \
               --dry-run

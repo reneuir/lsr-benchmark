@@ -2,6 +2,7 @@
 import gzip
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import click
 import ir_datasets
@@ -17,16 +18,15 @@ from lsr_benchmark.click import option_lsr_dataset, option_retrieval_depth
 
 
 def find_index_path(path: Path) -> Path | None:
-    index_path = path / "doc-index"
+    index_path = path / "index"
     if index_path.exists():
         return index_path
 
     return None
 
 
-def dataset_id(dataset: str) -> str:
-    dataset_path = Path(dataset)
-    return dataset_path.name if dataset_path.is_dir() else dataset
+def joint_dataset_id(index_path: Path) -> str:
+    return index_path.stem
 
 
 def resolve_index_paths(index: Path, dataset: str) -> list[Path]:
@@ -44,9 +44,11 @@ def resolve_index_paths(index: Path, dataset: str) -> list[Path]:
         raise click.UsageError(f"No PyTerrier index found in '{index}'.")
 
     dataset_path = Path(dataset)
-    dataset_name = dataset_id(dataset)
+    dataset_name = joint_dataset_id(index)
     if not dataset_path.is_dir() or dataset_name not in JOINT_TO_DATASETS:
-        raise click.UsageError(f"PyTerrier indexes found in joint index structure for non-joint dataset '{dataset}'.")
+        raise click.UsageError(
+            f"PyTerrier indexes found in joint index structure for non-joint dataset '{dataset_name}'."
+        )
 
     individual_datasets = JOINT_TO_DATASETS[dataset_name]["datasets"]
     missing_datasets = [name for name in individual_datasets if name not in index_paths]
@@ -77,20 +79,17 @@ def joined_documents(index_paths: list[Path], behaviour: DuplicateBehaviour):
 
             yield doc
 
-        del source_index
-        shutil.rmtree(index_path.parent)
-
 
 def load_index(index_path: Path, dataset: str):
     index_paths = resolve_index_paths(index_path, dataset)
     if len(index_paths) == 1:
         return pt.terrier.TerrierIndex(index_paths[0])
 
-    joined_index_path = index_path / "doc-index"
-    joined_index_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(TemporaryDirectory().name)
+    joined_index_path = tmp / "index"
     index = pt.terrier.TerrierIndex(joined_index_path)
-    behaviour = JOINT_TO_DATASETS[dataset_id(dataset)]["settings"].doc
-    indexer = index.toks_indexer()
+    behaviour = JOINT_TO_DATASETS[joint_dataset_id(index_path)]["settings"].doc
+    indexer = index.toks_indexer(meta={"docno": 100})
     indexer.setProperty("termpipelines", "Stopwords,PorterStemmer")
     indexer.index(joined_documents(index_paths, behaviour))
 
@@ -98,7 +97,7 @@ def load_index(index_path: Path, dataset: str):
 
 
 def write_index_metadata(index_path: Path, out_path: Path) -> None:
-    if (index_path / "doc-index").is_dir():
+    if (index_path / "index").is_dir():
         shutil.copy(index_path / "doc-ir-metadata.yml", out_path / "index-metadata.yml")
     else:
         metadata_paths = sorted(
@@ -125,6 +124,7 @@ def write_index_metadata(index_path: Path, out_path: Path) -> None:
             "data": metadata[0]["data"],
             "resources": {resource: {} for resource, _ in resource_keys},
         }
+        combined_metadata["data"]["test collection"]["name"] = joint_dataset_id(index_path)
 
         for resource, key in resource_keys:
             total = 0.0
@@ -175,6 +175,8 @@ def main(dataset, output, index_path, retrieval, k):
 
     register_metadata({"actor": {"team": "reneuir-baselines"}, "tag": f"pyterrier-naive-{retrieval.lower()}-top-{k}"})
 
+    if not (index_path / "index").is_dir():
+        index_path = next(index_path.iterdir())
     write_index_metadata(index_path, output)
     index = load_index(index_path, dataset)
 

@@ -48,7 +48,6 @@ def run_retrieval_engine(
 
     temporary_dset_path = False
     is_lexical_index = "pyterrier-naive" in docker_image
-    is_lexical_joint_index = dataset_id  in JOINT_TO_DATASETS and is_lexical_index
 
     if isinstance(dataset_id, Path):
         dataset_path = dataset_id.resolve()
@@ -59,12 +58,14 @@ def run_retrieval_engine(
         dataset_path = temporary_directory()
         temporary_dset_path = True
 
+    is_lexical_joint_index = dataset_id  in JOINT_TO_DATASETS and is_lexical_index
+
     if is_lexical_joint_index:
         tmp = TemporaryDirectory()
         for dset in JOINT_TO_DATASETS[dataset_id]["datasets"]:
-            emb_dir = download_embeddings(embedding, dataset_id, tira)
-            shutil.copytree(emb_dir / dset, tmp)
-        embeddings_dir = Path(tmp)
+            emb_dir = download_embeddings(embedding, dset, tira)
+            shutil.copytree(emb_dir, f"{tmp.name}/{dataset_id}/{dset}")
+        embeddings_dir = Path(tmp.name)
     else:
         embeddings_dir = download_embeddings(embedding, dataset_id, tira)
 
@@ -242,12 +243,16 @@ def normalize_retrieval_inputs(datasets, embeddings):
         embeddings = ["none"]
 
     for dataset in datasets:
-        for embedding in embeddings:
-            if isinstance(dataset, Path) and not isinstance(embedding, Path):
-                raise click.UsageError(
-                    "A local dataset has to be used in combination with local "
-                    "embeddings! Aborting."
-                )
+        if isinstance(dataset, Path):
+            for embedding in embeddings:
+                if embedding != "lexical" and not isinstance(embedding, Path):
+                    raise click.UsageError(
+                        "A local dataset has to be used in combination with local embeddings! Aborting."
+                    )
+        elif "lexical" in embeddings and dataset in JOINT_TO_DATASETS:
+            raise click.UsageError(
+                "A joint dataset has to be supplied as a local path when used with a lexical PyTerrier index! Aborting."
+            )
 
     return datasets, embeddings, is_paired
 
@@ -263,9 +268,14 @@ def validate_retrieval_selection(approaches, datasets, embeddings, print_message
         if not values:
             print_message(message, FormatMsgType.ERROR)
             return False
-    if "lexical" in embeddings and any(a != "pyterrier-naive" for a in approaches):
-        print_message("Lexical PyTerrier Indeces can only be used with lexical retrieval.")
-        return False
+    if "lexical" in embeddings:
+        if len(embeddings) > 1:
+            print_message("Lexical PyTerrier Indexes can not be used alongside other embeddings.")
+            return False
+
+        if any(a != "pyterrier-naive" for a in approaches):
+            print_message("Lexical PyTerrier Indexes can only be used with lexical retrieval.")
+            return False
     return True
 
 
