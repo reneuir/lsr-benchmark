@@ -10,26 +10,116 @@ from tira.io_utils import (
     log_message,
     verify_docker_installation,
 )
-from tira.third_party_integrations import temporary_directory
 from tira.check_format import check_format
 from tira.rest_api_client import Client
 from pathlib import Path
 from lsr_benchmark.datasets import (
+    TIRA_DATASET_ID_TO_IR_DATASET_ID,
     IR_DATASET_TO_TIRA_DATASET,
     all_datasets,
     all_dense_embeddings,
     all_embeddings,
 )
 from lsr_benchmark._commands._verify_installation import EXAMPLE_RETRIEVAL_ENGINE
-from lsr_benchmark._commands._modify_data import JOINT_TO_DATASETS
+from lsr_benchmark._commands._modify_data import JOINT_TO_DATASETS, DuplicateBehaviour
 from lsr_benchmark._commands.download_embeddings import download_embeddings
 from lsr_benchmark.retrieval_suites import RETRIEVAL_SUITES
 import shutil
 import yaml
 from tira.io_utils import docker_supported_target_platform
+from tira.third_party_integrations import default_tira_cache_dir
 import os
 import itertools
+import ir_datasets
+import json
 from tempfile import TemporaryDirectory
+
+
+LEXICAL_APPROACH = "pyterrier-naive"
+LEXICAL_EMBEDDING = "lexical"
+
+
+def export_queries(dataset_id: str, target_dir: Path) -> None:
+    if dataset_id in JOINT_TO_DATASETS:
+        individual_datasets = JOINT_TO_DATASETS[dataset_id]["datasets"]
+        behaviour = JOINT_TO_DATASETS[dataset_id]["settings"].query
+    else:
+        individual_datasets = [dataset_id]
+        behaviour = DuplicateBehaviour.FAIL
+
+    seen_ids: set[str] = set()
+    queries_path = Path(target_dir) / "queries.jsonl"
+
+    with queries_path.open("w", encoding="utf-8") as f:
+        for i, dset in enumerate(individual_datasets):
+            prefix = f"d{i}"
+            ir_dataset = ir_datasets.load(TIRA_DATASET_ID_TO_IR_DATASET_ID[dset])
+
+            for q in ir_dataset.queries_iter():
+                qid = str(q.query_id)
+
+                if behaviour == DuplicateBehaviour.FAIL:
+                    if qid in seen_ids:
+                        raise ValueError(f"Duplicate qid '{qid}' found while joining datasets.")
+                    seen_ids.add(qid)
+                elif behaviour == DuplicateBehaviour.PREFIX:
+                    qid = f"{prefix}-{qid}"
+                elif behaviour == DuplicateBehaviour.SKIP:
+                    if qid in seen_ids:
+                        continue
+                    seen_ids.add(qid)
+
+                f.write(json.dumps({"qid": qid, "query": q.default_text()}) + "\n")
+
+
+def _is_lexical_approach(docker_image: str) -> bool:
+    return LEXICAL_APPROACH in docker_image
+
+
+def _prepare_dataset_dir(
+    dataset_id: Union[str, Path],
+    is_lexical: bool,
+    stack: contextlib.ExitStack,
+) -> tuple[str, Path]:
+    if isinstance(dataset_id, Path):
+        return dataset_id.stem, dataset_id.resolve()
+
+    dataset_path = Path(stack.enter_context(TemporaryDirectory()))
+    if is_lexical:
+        export_queries(dataset_id, dataset_path)
+    return dataset_id, dataset_path
+
+
+def _prepare_embeddings_dir(
+    embedding: Union[str, Path],
+    dataset_id: str,
+    is_lexical_joint: bool,
+    tira: Client,
+    stack: contextlib.ExitStack,
+) -> tuple[Path, bool]:
+    """Return (embeddings_dir, needs_tira_cache_mount)."""
+    if not is_lexical_joint:
+        return download_embeddings(embedding, dataset_id, tira), False
+
+    cached_lexical_path = Path(default_tira_cache_dir()) / "extracted_runs" / "lsr-benchmark" / dataset_id / "lexical"
+    if (cached_lexical_path / "index").is_dir():
+        return cached_lexical_path, False
+
+    tmp_dir = Path(stack.enter_context(TemporaryDirectory()))
+    for dset in JOINT_TO_DATASETS[dataset_id]["datasets"]:
+        emb_dir = download_embeddings(embedding, dset, tira)
+        shutil.copytree(emb_dir, tmp_dir / dataset_id / dset)
+    return tmp_dir, True
+
+
+def _write_joint_metadata(output_dir: Path, dataset_id: str) -> None:
+    for meta_file in ("index-metadata.yml", "retrieval-metadata.yml"):
+        meta_path = output_dir / meta_file
+        with meta_path.open("r") as f:
+            meta = yaml.safe_load(f)
+        meta["data"]["test collection"]["union of subsamples"] = JOINT_TO_DATASETS[dataset_id]["datasets"]
+        with meta_path.open("w") as f:
+            yaml.safe_dump(meta, f, default_flow_style=False, sort_keys=False)
 
 
 def run_retrieval_engine(
@@ -42,55 +132,41 @@ def run_retrieval_engine(
     cpus=None,
     memory=None,
 ):
-    if output_dir is not None and Path(output_dir).exists():
+    output_dir = Path(output_dir) if output_dir is not None else None
+    if output_dir is not None and output_dir.exists():
         return
+
     tira = Client()
+    is_lexical = _is_lexical_approach(docker_image)
 
-    temporary_dset_path = False
-    is_lexical_index = "pyterrier-naive" in docker_image
-    is_lexical_joint_index = dataset_id  in JOINT_TO_DATASETS and is_lexical_index
+    with contextlib.ExitStack() as stack:
+        dataset_id, dataset_path = _prepare_dataset_dir(dataset_id, is_lexical, stack)
+        is_lexical_joint = is_lexical and dataset_id in JOINT_TO_DATASETS
+        embeddings_dir, mount_tira_cache = _prepare_embeddings_dir(embedding, dataset_id, is_lexical_joint, tira, stack)
 
-    if isinstance(dataset_id, Path):
-        dataset_path = dataset_id.resolve()
-        dataset_id = dataset_id.stem
-    elif is_lexical_index:
-        dataset_path = tira.download_dataset("lsr-benchmark", dataset_id)
-    else:
-        dataset_path = temporary_directory()
-        temporary_dset_path = True
-
-    if is_lexical_joint_index:
-        tmp = TemporaryDirectory()
-        for dset in JOINT_TO_DATASETS[dataset_id]["datasets"]:
-            emb_dir = download_embeddings(embedding, dataset_id, tira)
-            shutil.copytree(emb_dir / dset, tmp)
-        embeddings_dir = Path(tmp)
-    else:
-        embeddings_dir = download_embeddings(embedding, dataset_id, tira)
-
-    mount_directory = None
-    if embeddings_dir:
         mount_directory = {"embeddings": embeddings_dir}
-    execution_dir = MonitoredExecution().run(
-        lambda tmp_dir: tira.local_execution.run(
-            image=docker_image,
-            command=command,
-            input_dir=dataset_path,
-            output_dir=tmp_dir,
-            allow_network=False,
-            input_run=embeddings_dir,
-            mount_directory=mount_directory,
-            platform=platform if platform else docker_supported_target_platform(),
-            cpu_count=cpus,
-            mem_limit=memory,
-        )
-    )
-    tmp_dir = execution_dir / "output"
+        if mount_tira_cache:
+            mount_directory["TIRA_CACHE"] = {"path": default_tira_cache_dir(), "mode": "rw"}
 
+        execution_dir = MonitoredExecution().run(
+            lambda tmp_dir: tira.local_execution.run(
+                image=docker_image,
+                command=command,
+                input_dir=dataset_path,
+                output_dir=tmp_dir,
+                allow_network=False,
+                input_run=embeddings_dir,
+                mount_directory=mount_directory,
+                platform=platform or docker_supported_target_platform(),
+                cpu_count=cpus,
+                mem_limit=memory,
+            )
+        )
+
+    tmp_dir = execution_dir / "output"
     result, msg = check_format(tmp_dir, ["run.txt"], {})
     if result != FormatMsgType.OK:
         if output_dir is not None:
-            output_dir = Path(output_dir)
             output_dir.mkdir(parents=True)
             shutil.copytree(execution_dir, output_dir / ".failed")
         print(msg)
@@ -100,24 +176,18 @@ def run_retrieval_engine(
 
     if output_dir is not None:
         from tira.io_utils import patch_ir_metadata
+
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(tmp_dir, output_dir)
-        patch_ir_metadata(output_dir, {"data": {"test collection": {"name": "/tira-data/input"}}}, {"data": {"test collection": {"name": dataset_id}}})
+        patch_ir_metadata(
+            output_dir,
+            {"data": {"test collection": {"name": "/tira-data/input"}}},
+            {"data": {"test collection": {"name": dataset_id}}},
+        )
         if dataset_id in JOINT_TO_DATASETS:
-            for meta_file in ["index-metadata.yml", "retrieval-metadata.yml"]:
-                with open(output_dir/meta_file, "r") as f:
-                    meta = yaml.safe_load(f)
-                meta["data"]["test collection"]["union of subsamples"] = JOINT_TO_DATASETS[dataset_id]["datasets"]
-                with open(output_dir / meta_file, "w") as f:
-                    yaml.dump(meta, f, default_flow_style=False, sort_keys=False)
-
-    if temporary_dset_path:
-        shutil.rmtree(dataset_path)
-    if is_lexical_joint_index:
-        tmp.cleanup()
+            _write_joint_metadata(output_dir, dataset_id)
 
     return tag
-
 
 def get_approach_to_execution(approaches, platform, embedding, print_message):
     tira = Client()
@@ -217,20 +287,17 @@ def normalize_retrieval_inputs(datasets, embeddings):
         is_paired = True
         datasets = []
         for e in embeddings:
-            meta_file = e / "doc"
-            if (meta_file / "doc-ir-metadata.yml").exists():
-                meta_file /= "doc-ir-metadata.yml"
-            elif (meta_file / "d0-doc-ir-metadata.yml").exists():
-                meta_file /= "d0-doc-ir-metadata.yml"
+            doc_dir = e / "doc"
+            if (doc_dir / "doc-ir-metadata.yml").exists():
+                meta_file = doc_dir / "doc-ir-metadata.yml"
+            elif (doc_dir / "d0-doc-ir-metadata.yml").exists():
+                meta_file = doc_dir / "d0-doc-ir-metadata.yml"
             else:
                 raise FileNotFoundError("No metadata file found to retrieve dataset from. Aborting!")
-            with open(e / meta_file, "r") as f:
+            with meta_file.open("r") as f:
                 meta = yaml.safe_load(f)
-            test_collecton = meta["data"]["test collection"]
-            if "subsample of" in test_collecton:
-                datasets.append(test_collecton["subsample of"])
-            else:
-                datasets.append(test_collecton["name"])
+            test_collection = meta["data"]["test collection"]
+            datasets.append(test_collection.get("subsample of", test_collection["name"]))
     elif (not datasets or "all" in datasets) and any(isinstance(e, Path) for e in embeddings):
         raise ValueError("Can't use both local and remote embeddings when running on all datasets. Aborting!")
     elif not datasets or "all" in datasets:
@@ -242,32 +309,44 @@ def normalize_retrieval_inputs(datasets, embeddings):
         embeddings = ["none"]
 
     for dataset in datasets:
-        for embedding in embeddings:
-            if isinstance(dataset, Path) and not isinstance(embedding, Path):
-                raise click.UsageError(
-                    "A local dataset has to be used in combination with local "
-                    "embeddings! Aborting."
-                )
+        if isinstance(dataset, Path):
+            for embedding in embeddings:
+                if embedding == LEXICAL_EMBEDDING:
+                    raise click.UsageError("Lexical approaches don't support local datasets! Aborting.")
+                if not isinstance(embedding, Path):
+                    raise click.UsageError(
+                        "A local dataset has to be used in combination with local embeddings! Aborting."
+                    )
+        if dataset in JOINT_TO_DATASETS and tuple(embeddings) != (LEXICAL_EMBEDDING,):
+            raise click.UsageError("Joint datasets require a path to the local dataset! Aborting.")
 
     return datasets, embeddings, is_paired
-
 
 def validate_retrieval_selection(approaches, datasets, embeddings, print_message):
     """Report missing retrieval inputs and return whether the selection is usable."""
     missing = (
         (datasets, "No datasets are passed."),
-        (embeddings, "No embedding are passed."),
+        (embeddings, "No embeddings are passed."),
         (approaches, "No approaches are passed."),
     )
     for values, message in missing:
         if not values:
             print_message(message, FormatMsgType.ERROR)
             return False
-    if "lexical" in embeddings and any(a != "pyterrier-naive" for a in approaches):
-        print_message("Lexical PyTerrier Indeces can only be used with lexical retrieval.")
-        return False
-    return True
 
+    if LEXICAL_EMBEDDING in embeddings:
+        if len(embeddings) > 1:
+            print_message("Lexical PyTerrier indexes cannot be used alongside other embeddings.", FormatMsgType.ERROR)
+            return False
+        if any(a != LEXICAL_APPROACH for a in approaches):
+            print_message("Lexical PyTerrier indexes can only be used with lexical retrieval.", FormatMsgType.ERROR)
+            return False
+
+    if LEXICAL_APPROACH in approaches and tuple(embeddings) != (LEXICAL_EMBEDDING,):
+        print_message("Lexical retrieval can only be used with lexical PyTerrier indexes.", FormatMsgType.ERROR)
+        return False
+
+    return True
 
 def resolve_execution_platform(print_message):
     """Validate Docker and return a supported execution platform, if available."""
@@ -439,7 +518,7 @@ def report_retrieval_stats(stats, print_message):
 )
 @click.option(
     "--dataset",
-    type=ChoiceOrPath(["all"] + all_datasets()),
+    type=ChoiceOrPath(["all"] + all_datasets() + list(JOINT_TO_DATASETS.keys())),
     multiple=True,
     help="The datasets to run on.",
 )
@@ -447,7 +526,7 @@ def report_retrieval_stats(stats, print_message):
     "--embedding",
     type=ChoiceOrPath(["all", "none", "lexical"] + all_embeddings() + list(all_dense_embeddings())),
     multiple=True,
-    help="The datasets to run on.",
+    help="The embeddings to run on.",
 )
 @click.option(
     "--cpus",

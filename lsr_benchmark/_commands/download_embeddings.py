@@ -29,8 +29,11 @@ def download_embeddings(embedding: str | Path, dataset: str, tira) -> Path:
     else:
         raise ValueError(f"Unable to download unknown embeddings {embedding!r} for dataset {dataset!r}. Aborting!")
 
-    for folder in ["doc", "query"]:
-        meta_file = embeddings_dir / folder / f"{folder}-ir-metadata.yml"
+    if embedding == "lexical":
+        meta_files = [embeddings_dir / "doc-ir-metadata.yml"]
+    else:
+        meta_files = [embeddings_dir / folder / f"{folder}-ir-metadata.yml" for folder in ["doc", "query"]]
+    for meta_file in meta_files:
         with open(meta_file, "r") as f:
             meta = yaml.safe_load(f)
 
