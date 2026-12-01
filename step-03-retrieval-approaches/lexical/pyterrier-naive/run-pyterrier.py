@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import gzip
+import json
+import os
 import shutil
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 import click
-import ir_datasets
 import pandas as pd
 import pyterrier as pt
 import yaml
@@ -17,34 +18,24 @@ from lsr_benchmark._commands._modify_data import JOINT_TO_DATASETS, DuplicateBeh
 from lsr_benchmark.click import option_lsr_dataset, option_retrieval_depth
 
 
-def find_index_path(path: Path) -> Path | None:
-    index_path = path / "index"
-    if index_path.exists():
-        return index_path
-
-    return None
+def is_direct_index(path: Path) -> bool:
+    return (path / "index").is_dir()
 
 
 def joint_dataset_id(index_path: Path) -> str:
     return index_path.stem
 
 
-def resolve_index_paths(index: Path, dataset: str) -> list[Path]:
-    direct_index = find_index_path(index)
-    if direct_index:
-        return [direct_index]
-
+def resolve_joint_index_paths(index_path: Path, dataset: str) -> list[Path]:
     index_paths = {
-        path.name: index_path
-        for path in index.iterdir()
-        if path.is_dir() and (index_path := find_index_path(path)) is not None
+        path.name: path / "index" for path in index_path.iterdir() if path.is_dir() and is_direct_index(path)
     }
 
     if not index_paths:
-        raise click.UsageError(f"No PyTerrier index found in '{index}'.")
+        raise click.UsageError(f"No PyTerrier index found in '{index_path}'.")
 
     dataset_path = Path(dataset)
-    dataset_name = joint_dataset_id(index)
+    dataset_name = joint_dataset_id(index_path)
     if not dataset_path.is_dir() or dataset_name not in JOINT_TO_DATASETS:
         raise click.UsageError(
             f"PyTerrier indexes found in joint index structure for non-joint dataset '{dataset_name}'."
@@ -80,74 +71,88 @@ def joined_documents(index_paths: list[Path], behaviour: DuplicateBehaviour):
             yield doc
 
 
-def load_index(index_path: Path, dataset: str):
-    index_paths = resolve_index_paths(index_path, dataset)
-    if len(index_paths) == 1:
-        return pt.terrier.TerrierIndex(index_paths[0])
+def combine_index_metadata(index_path: Path) -> dict:
+    metadata_paths = sorted(
+        path / "doc-ir-metadata.yml"
+        for path in index_path.iterdir()
+        if path.is_dir() and (path / "doc-ir-metadata.yml").is_file()
+    )
+    if not metadata_paths:
+        raise ValueError(f"No doc-ir-metadata.yml files found in subdirectories of '{index_path}'.")
 
-    tmp = Path(TemporaryDirectory().name)
-    joined_index_path = tmp / "index"
-    index = pt.terrier.TerrierIndex(joined_index_path)
-    behaviour = JOINT_TO_DATASETS[joint_dataset_id(index_path)]["settings"].doc
+    metadata = []
+    for metadata_path in metadata_paths:
+        with metadata_path.open() as f:
+            metadata.append(yaml.safe_load(f))
+
+    resource_keys = (
+        ("cpu", "energy used system"),
+        ("gpu", "energy used system"),
+        ("ram", "energy used system"),
+        ("runtime", "wallclock"),
+    )
+    combined_metadata = {
+        "actor": metadata[0]["actor"],
+        "data": metadata[0]["data"],
+        "resources": {resource: {} for resource, _ in resource_keys},
+    }
+    combined_metadata["data"]["test collection"]["name"] = joint_dataset_id(index_path)
+
+    for resource, key in resource_keys:
+        total = 0.0
+        unit = None
+        all_null = True
+        for item in metadata:
+            value, current_unit = str(item["resources"][resource][key]).split(maxsplit=1)
+            if unit is None:
+                unit = current_unit
+            elif current_unit != unit:
+                raise ValueError(f"Mismatching units for resources.{resource}.{key}: {unit!r} and {current_unit!r}.")
+
+            if value != "null":
+                total += float(value)
+                all_null = False
+
+        combined_value = "null" if all_null else f"{total:g}"
+        combined_metadata["resources"][resource][key] = f"{combined_value} {unit}"
+
+    return combined_metadata
+
+
+def build_joint_index(index_path: Path, dataset: str) -> Path:
+    sub_index_paths = resolve_joint_index_paths(index_path, dataset)
+    dataset_id = joint_dataset_id(index_path)
+
+    tira_cache = os.environ.get("TIRA_CACHE")
+    if tira_cache:
+        target_dir = Path(tira_cache) / "extracted_runs" / "lsr-benchmark" / dataset_id / "lexical"
+    else:
+        target_dir = Path(mkdtemp())
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    combined_metadata = combine_index_metadata(index_path)
+    with (target_dir / "doc-ir-metadata.yml").open("w") as f:
+        yaml.safe_dump(combined_metadata, f, sort_keys=False)
+
+    index = pt.terrier.TerrierIndex(target_dir / "index")
+    behaviour = JOINT_TO_DATASETS[dataset_id]["settings"].doc
     indexer = index.toks_indexer(meta={"docno": 100})
     indexer.setProperty("termpipelines", "Stopwords,PorterStemmer")
-    indexer.index(joined_documents(index_paths, behaviour))
+    indexer.index(joined_documents(sub_index_paths, behaviour))
 
-    return index
+    return target_dir
 
 
-def write_index_metadata(index_path: Path, out_path: Path) -> None:
-    if (index_path / "index").is_dir():
-        shutil.copy(index_path / "doc-ir-metadata.yml", out_path / "index-metadata.yml")
-    else:
-        metadata_paths = sorted(
-            path / "doc-ir-metadata.yml"
-            for path in index_path.iterdir()
-            if path.is_dir() and (path / "doc-ir-metadata.yml").is_file()
-        )
-        if not metadata_paths:
-            raise ValueError(f"No doc-ir-metadata.yml files found in subdirectories of '{index_path}'.")
+def load_queries(dataset: str | Path) -> pd.DataFrame:
+    queries_path = Path(dataset) / "queries.jsonl"
+    if not queries_path.is_file():
+        raise click.UsageError("No query file found. Aborting!")
 
-        metadata = []
-        for metadata_path in metadata_paths:
-            with metadata_path.open() as f:
-                metadata.append(yaml.safe_load(f))
+    with queries_path.open("r", encoding="utf-8") as f:
+        queries = [json.loads(line) for line in f if line.strip()]
 
-        resource_keys = (
-            ("cpu", "energy used system"),
-            ("gpu", "energy used system"),
-            ("ram", "energy used system"),
-            ("runtime", "wallclock"),
-        )
-        combined_metadata = {
-            "actor": metadata[0]["actor"],
-            "data": metadata[0]["data"],
-            "resources": {resource: {} for resource, _ in resource_keys},
-        }
-        combined_metadata["data"]["test collection"]["name"] = joint_dataset_id(index_path)
-
-        for resource, key in resource_keys:
-            total = 0.0
-            unit = None
-            all_null = True
-            for item in metadata:
-                value, current_unit = str(item["resources"][resource][key]).split(maxsplit=1)
-                if unit is None:
-                    unit = current_unit
-                elif current_unit != unit:
-                    raise ValueError(
-                        f"Mismatching units for resources.{resource}.{key}: {unit!r} and {current_unit!r}."
-                    )
-
-                if value != "null":
-                    total += float(value)
-                    all_null = False
-
-            combined_value = "null" if all_null else f"{total:g}"
-            combined_metadata["resources"][resource][key] = f"{combined_value} {unit}"
-
-        with (out_path / "index-metadata.yml").open("w") as f:
-            yaml.safe_dump(combined_metadata, f, sort_keys=False)
+    return pd.DataFrame(queries, columns=["qid", "query"]).astype({"qid": str, "query": str})
 
 
 @click.command()
@@ -170,19 +175,22 @@ def write_index_metadata(index_path: Path, out_path: Path) -> None:
 def main(dataset, output, index_path, retrieval, k):
     output.mkdir(parents=True, exist_ok=True)
     lsr_benchmark.register_to_ir_datasets(dataset)
-    ir_dataset = ir_datasets.load(f"lsr-benchmark/{dataset}")
     ensure_pyterrier_is_loaded(boot_packages=())
 
     register_metadata({"actor": {"team": "reneuir-baselines"}, "tag": f"pyterrier-naive-{retrieval.lower()}-top-{k}"})
 
-    if not (index_path / "index").is_dir():
-        index_path = next(index_path.iterdir())
-    write_index_metadata(index_path, output)
-    index = load_index(index_path, dataset)
+    if not is_direct_index(index_path):
+        subdirs = [p for p in index_path.iterdir() if p.is_dir()]
+        if len(subdirs) == 1:
+            index_path = subdirs[0]
 
-    queries = []
-    for i in ir_dataset.queries_iter():
-        queries.extend([{"qid": i.query_id, "query": i.default_text()}])
+    if not is_direct_index(index_path):
+        index_path = build_joint_index(index_path, dataset)
+
+    shutil.copy(index_path / "doc-ir-metadata.yml", output / "index-metadata.yml")
+    index = pt.terrier.TerrierIndex(index_path / "index")
+
+    queries = load_queries(dataset)
 
     pipeline = (
         pt.rewrite.tokenise(matchop=True)

@@ -1,4 +1,4 @@
-lsr-benchmark
+git+https://github.com/reneuir/lsr-benchmark.git@4c6e639d699594a6283c1537a83d501936756913
 tirex-tracker
 click
 python-terrier
