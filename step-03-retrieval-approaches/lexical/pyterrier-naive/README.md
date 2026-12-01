@@ -11,7 +11,8 @@ tira-cli code-submission \
     --task lsr-benchmark \
     --tira-vm-id reneuir-baselines \
     --dataset tiny-example-20251002_0-training \
-    --command '/run-pyterrier.py --dataset $inputDataset --output $outputDir --index $embeddings --retrieval BM25' \
+    --command '/index-and-retrieve.py --dataset $inputDataset --output $outputDir --index $embeddings --retrieval BM25' \
+    --mount-directory '$embeddings=lsr-benchmark/reneuir-baselines/pyterrier-lexical-index' \
     --dry-run
 ```
 
