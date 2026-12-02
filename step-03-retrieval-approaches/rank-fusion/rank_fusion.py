@@ -55,10 +55,11 @@ def write_embedding_metadata(run_paths: list[Path], target_dir: Path) -> None:
     target_dir.mkdir()
     next_index = {"doc": 0, "query": 0}
     for run_path in run_paths:
-        for path in sorted((run_path / ".embedding").iterdir(), key=lambda p: (len(p.name), p.name)):
-            meta_type = "doc" if path.name.endswith("doc-ir-metadata.yml") else "query"
-            shutil.copy(path, target_dir / f"d{next_index[meta_type]}-{meta_type}-ir-metadata.yml")
-            next_index[meta_type] += 1
+        if (run_path / ".embedding").is_dir():
+            for path in sorted((run_path / ".embedding").iterdir(), key=lambda p: (len(p.name), p.name)):
+                meta_type = "doc" if path.name.endswith("doc-ir-metadata.yml") else "query"
+                shutil.copy(path, target_dir / f"d{next_index[meta_type]}-{meta_type}-ir-metadata.yml")
+                next_index[meta_type] += 1
 
 
 def warm_up_ranx(runs: list[Run], norm: str, method: str) -> None:
@@ -87,7 +88,7 @@ def warm_up_ranx(runs: list[Run], norm: str, method: str) -> None:
 @click.option(
     "-m",
     "--method",
-    type=click.Choice(["min", "med", "anz", "log_isr", "bordafuse", "condorcet", "max", "sum", "mnz", "lsr"]),
+    type=click.Choice(["min", "med", "anz", "log_isr", "bordafuse", "condorcet", "max", "sum", "mnz", "isr"]),
     default="min",
 )
 @click.option("--output", type=Path, required=True)
@@ -108,7 +109,7 @@ def main(run_paths, norm, method, output):
         export_file_path=retrieval_metadata_path,
         export_format=ExportFormat.IR_METADATA,
     ):
-        fused = fuse(runs=runs, norm="min-max", method="min")
+        fused = fuse(runs=runs, norm=norm, method=method)
     with open(retrieval_metadata_path) as f:
         metadata[1].append(yaml.safe_load(f))
 

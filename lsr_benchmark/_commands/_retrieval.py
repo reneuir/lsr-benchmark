@@ -366,8 +366,6 @@ def _normalize_embedding_inputs(datasets, embeddings):
                     raise click.UsageError(
                         "A local dataset has to be used in combination with local embeddings! Aborting."
                     )
-        if dataset in JOINT_TO_DATASETS and tuple(embeddings) != (LEXICAL_EMBEDDING,):
-            raise click.UsageError("Joint datasets require a path to the local dataset! Aborting.")
 
     return datasets, embeddings, is_paired
 
@@ -378,7 +376,6 @@ def _normalize_rank_fusion_inputs(runs):
         raise click.UsageError("The approach 'rank-fusion' requires at least two runs to be passed.")
     if any(not isinstance(run, Path) for run in runs):
         raise click.UsageError("The approach 'rank-fusion' currently doesn't support remote runs. Aborting!")
-    # TODO: check only for "run.txt.gz"
     if not all((run / "run.txt.gz").exists() for run in runs):
         raise click.UsageError("Not all passed directories contain valid runs (txt.gz files are expected).")
 
@@ -486,8 +483,11 @@ def fused_runs_name(runs, dataset):
     """Directory name for the fused runs, e.g. 'model-a_seismic+model-b_int8_seismic'."""
     run_tags = []
     for run in runs:
-        quant_level, embedding_model = read_embedding_metadata(run / ".embedding", dataset)
-        run_tags.append((embedding_model, quant_level or "", run.name))
+        if run.name.startswith(LEXICAL_APPROACH):
+            run_tags.append((LEXICAL_EMBEDDING, "", run.name))
+        else:
+            quant_level, embedding_model = read_embedding_metadata(run / ".embedding", dataset)
+            run_tags.append((embedding_model, quant_level or "", run.name))
 
     return "+".join(
         f"{model}_{quant}_{name}" if quant else f"{model}_{name}"
