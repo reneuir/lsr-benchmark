@@ -35,7 +35,7 @@ import json
 from tempfile import TemporaryDirectory
 
 
-LEXICAL_APPROACH = "pyterrier-naive"
+LEXICAL_APPROACH = "pyterrier-lexical-retrieval"
 LEXICAL_EMBEDDING = "lexical"
 
 
@@ -70,10 +70,6 @@ def export_queries(dataset_id: str, target_dir: Path) -> None:
                     seen_ids.add(qid)
 
                 f.write(json.dumps({"qid": qid, "query": q.default_text()}) + "\n")
-
-
-def _is_lexical_approach(docker_image: str) -> bool:
-    return LEXICAL_APPROACH in docker_image
 
 
 def _prepare_dataset_dir(
@@ -137,7 +133,7 @@ def run_retrieval_engine(
         return
 
     tira = Client()
-    is_lexical = _is_lexical_approach(docker_image)
+    is_lexical = embedding == LEXICAL_EMBEDDING
 
     with contextlib.ExitStack() as stack:
         dataset_id, dataset_path = _prepare_dataset_dir(dataset_id, is_lexical, stack)
