@@ -1,42 +1,47 @@
 import contextlib
-import click
-from dataclasses import dataclass
 import io
+import itertools
+import json
+import os
+import shutil
 import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Mapping, Optional, Union
+
+import click
+import ir_datasets
+import yaml
+from tira.check_format import check_format
 from tira.io_utils import (
     FormatMsgType,
     MonitoredExecution,
+    docker_supported_target_platform,
     log_message,
     verify_docker_installation,
 )
-from tira.check_format import check_format
 from tira.rest_api_client import Client
-from pathlib import Path
+from tira.third_party_integrations import default_tira_cache_dir
+
+from lsr_benchmark._commands._modify_data import JOINT_TO_DATASETS, DuplicateBehaviour
+from lsr_benchmark._commands._verify_installation import EXAMPLE_RETRIEVAL_ENGINE
+from lsr_benchmark._commands.download_embeddings import download_embeddings
 from lsr_benchmark.datasets import (
-    TIRA_DATASET_ID_TO_IR_DATASET_ID,
     IR_DATASET_TO_TIRA_DATASET,
+    TIRA_DATASET_ID_TO_IR_DATASET_ID,
     all_datasets,
     all_dense_embeddings,
     all_embeddings,
 )
-from lsr_benchmark._commands._verify_installation import EXAMPLE_RETRIEVAL_ENGINE
-from lsr_benchmark._commands._modify_data import JOINT_TO_DATASETS, DuplicateBehaviour
-from lsr_benchmark._commands.download_embeddings import download_embeddings
 from lsr_benchmark.retrieval_suites import RETRIEVAL_SUITES
-import shutil
-import yaml
-from tira.io_utils import docker_supported_target_platform
-from tira.third_party_integrations import default_tira_cache_dir
-import os
-import itertools
-import ir_datasets
-import json
-from tempfile import TemporaryDirectory
-
 
 LEXICAL_APPROACH = "pyterrier-lexical-retrieval"
 LEXICAL_EMBEDDING = "lexical"
+
+
+def is_rank_fusion_approach(approach):
+    return "rank-fusion" in approach
 
 
 def export_queries(dataset_id: str, target_dir: Path) -> None:
@@ -108,12 +113,20 @@ def _prepare_embeddings_dir(
     return tmp_dir, True
 
 
-def _write_joint_metadata(output_dir: Path, dataset_id: str) -> None:
+def _update_extra_metadata(
+    output_dir: Path,
+    dataset_id: str,
+    is_joint_dataset: bool,
+    is_rank_fusion: bool,
+) -> None:
     for meta_file in ("index-metadata.yml", "retrieval-metadata.yml"):
         meta_path = output_dir / meta_file
         with meta_path.open("r") as f:
             meta = yaml.safe_load(f)
-        meta["data"]["test collection"]["union of subsamples"] = JOINT_TO_DATASETS[dataset_id]["datasets"]
+        if is_joint_dataset:
+            meta["data"]["test collection"]["union of subsamples"] = JOINT_TO_DATASETS[dataset_id]["datasets"]
+        if is_rank_fusion:
+            meta["data"]["fused runs"] = output_dir.parent.name.split("+")
         with meta_path.open("w") as f:
             yaml.safe_dump(meta, f, default_flow_style=False, sort_keys=False)
 
@@ -123,6 +136,8 @@ def run_retrieval_engine(
     command,
     dataset_id,
     embedding,
+    is_rank_fusion,
+    additional_mounts,
     output_dir=None,
     platform=None,
     cpus=None,
@@ -133,16 +148,25 @@ def run_retrieval_engine(
         return
 
     tira = Client()
-    is_lexical = embedding == LEXICAL_EMBEDDING
+    mount_directory = {}
 
     with contextlib.ExitStack() as stack:
-        dataset_id, dataset_path = _prepare_dataset_dir(dataset_id, is_lexical, stack)
-        is_lexical_joint = is_lexical and dataset_id in JOINT_TO_DATASETS
-        embeddings_dir, mount_tira_cache = _prepare_embeddings_dir(embedding, dataset_id, is_lexical_joint, tira, stack)
+        if is_rank_fusion:
+            dataset_path = Path(stack.enter_context(TemporaryDirectory()))
+            embeddings_dir = None
+        else:
+            is_lexical = embedding == LEXICAL_EMBEDDING
+            dataset_id, dataset_path = _prepare_dataset_dir(dataset_id, is_lexical, stack)
+            is_lexical_joint = is_lexical and dataset_id in JOINT_TO_DATASETS
+            embeddings_dir, mount_tira_cache = _prepare_embeddings_dir(
+                embedding, dataset_id, is_lexical_joint, tira, stack
+            )
+            mount_directory["embeddings"] = embeddings_dir
+            if mount_tira_cache:
+                mount_directory["TIRA_CACHE"] = {"path": default_tira_cache_dir(), "mode": "rw"}
 
-        mount_directory = {"embeddings": embeddings_dir}
-        if mount_tira_cache:
-            mount_directory["TIRA_CACHE"] = {"path": default_tira_cache_dir(), "mode": "rw"}
+        if additional_mounts:
+            mount_directory.update(additional_mounts)
 
         execution_dir = MonitoredExecution().run(
             lambda tmp_dir: tira.local_execution.run(
@@ -180,17 +204,22 @@ def run_retrieval_engine(
             {"data": {"test collection": {"name": "/tira-data/input"}}},
             {"data": {"test collection": {"name": dataset_id}}},
         )
-        if dataset_id in JOINT_TO_DATASETS:
-            _write_joint_metadata(output_dir, dataset_id)
+        is_joint_dataset = dataset_id in JOINT_TO_DATASETS
+        if is_joint_dataset or is_rank_fusion:
+            _update_extra_metadata(output_dir, dataset_id, is_joint_dataset, is_rank_fusion)
 
     return tag
+
 
 def get_approach_to_execution(approaches, platform, embedding, print_message):
     tira = Client()
     approach_to_execution = {}
     for approach in approaches:
         if approach in EXAMPLE_RETRIEVAL_ENGINE[platform]:
-            approach_to_execution[approach] = {"tag": EXAMPLE_RETRIEVAL_ENGINE[platform][approach]["image"], "command": EXAMPLE_RETRIEVAL_ENGINE[platform][approach]["command"]}
+            approach_to_execution[approach] = {
+                "tag": EXAMPLE_RETRIEVAL_ENGINE[platform][approach]["image"],
+                "command": EXAMPLE_RETRIEVAL_ENGINE[platform][approach]["command"],
+            }
         else:
             software_def = None
             last_error = None
@@ -206,9 +235,13 @@ def get_approach_to_execution(approaches, platform, embedding, print_message):
             if software_def is None and last_error is not None:
                 raise last_error
 
-            approach_to_execution[approach] = {"tag": software_def["public_image_name"], "command": software_def["command"]}
+            approach_to_execution[approach] = {
+                "tag": software_def["public_image_name"],
+                "command": software_def["command"],
+            }
 
     return approach_to_execution
+
 
 class ChoiceOrPath(click.ParamType):
     def __init__(self, choices):
@@ -230,7 +263,7 @@ class ChoiceOrPath(click.ParamType):
             f"{value!r} is not one of "
             f"{choices_str} or an existing path to a directory.",
             param,
-            ctx
+            ctx,
         )
 
 
@@ -275,10 +308,30 @@ def resolve_retrieval_configuration(suite, approaches, datasets, embeddings):
     )
 
 
-def normalize_retrieval_inputs(datasets, embeddings):
+def normalize_retrieval_inputs(datasets, embeddings, approaches):
+    """Expand default/all inputs and validate them.
+
+    For rank fusion, the embeddings are the directories of the runs to fuse
+    and the dataset is read from their metadata.
+    """
+    is_rank_fusion = bool(approaches) and is_rank_fusion_approach(approaches[0])
+
+    for approach in approaches[1:]:
+        if is_rank_fusion != is_rank_fusion_approach(approach):
+            raise click.UsageError("The approach 'rank-fusion' can not be used alongside other approaches.")
+
+    if is_rank_fusion:
+        is_paired = False
+        datasets, embeddings = _normalize_rank_fusion_inputs(embeddings)
+    else:
+        datasets, embeddings, is_paired = _normalize_embedding_inputs(datasets, embeddings)
+
+    return datasets, embeddings, is_paired, is_rank_fusion
+
+
+def _normalize_embedding_inputs(datasets, embeddings):
     """Expand default/all inputs and validate local dataset/embedding pairs."""
     is_paired = False
-
     if not datasets and embeddings and all(isinstance(e, Path) for e in embeddings):
         is_paired = True
         datasets = []
@@ -294,9 +347,9 @@ def normalize_retrieval_inputs(datasets, embeddings):
                 meta = yaml.safe_load(f)
             test_collection = meta["data"]["test collection"]
             datasets.append(test_collection.get("subsample of", test_collection["name"]))
-    elif (not datasets or "all" in datasets) and any(isinstance(e, Path) for e in embeddings):
-        raise ValueError("Can't use both local and remote embeddings when running on all datasets. Aborting!")
     elif not datasets or "all" in datasets:
+        if any(isinstance(e, Path) for e in embeddings):
+            raise ValueError("Can't use both local and remote embeddings when running on all datasets. Aborting!")
         datasets = all_datasets()
 
     if not embeddings or "all" in embeddings:
@@ -313,10 +366,32 @@ def normalize_retrieval_inputs(datasets, embeddings):
                     raise click.UsageError(
                         "A local dataset has to be used in combination with local embeddings! Aborting."
                     )
-        if dataset in JOINT_TO_DATASETS and tuple(embeddings) != (LEXICAL_EMBEDDING,):
-            raise click.UsageError("Joint datasets require a path to the local dataset! Aborting.")
 
     return datasets, embeddings, is_paired
+
+
+def _normalize_rank_fusion_inputs(runs):
+    """Validate the run directories to fuse and return (datasets, runs)."""
+    if len(runs) < 2:
+        raise click.UsageError("The approach 'rank-fusion' requires at least two runs to be passed.")
+    if any(not isinstance(run, Path) for run in runs):
+        raise click.UsageError("The approach 'rank-fusion' currently doesn't support remote runs. Aborting!")
+    if not all((run / "run.txt.gz").exists() for run in runs):
+        raise click.UsageError("Not all passed directories contain valid runs (txt.gz files are expected).")
+
+    dataset_names = set()
+    for run in runs:
+        with open(run / "index-metadata.yml") as f:
+            meta = yaml.safe_load(f)
+        dataset_names.add(meta["data"]["test collection"]["name"])
+    if len(dataset_names) > 1:
+        raise click.UsageError(
+            "The approach 'rank-fusion' requires all runs to be of the same dataset, "
+            f"but found: {', '.join(sorted(dataset_names))}. Aborting!"
+        )
+
+    return (dataset_names.pop(),), tuple(run.resolve() for run in runs)
+
 
 def validate_retrieval_selection(approaches, datasets, embeddings, print_message):
     """Report missing retrieval inputs and return whether the selection is usable."""
@@ -343,6 +418,7 @@ def validate_retrieval_selection(approaches, datasets, embeddings, print_message
         return False
 
     return True
+
 
 def resolve_execution_platform(print_message):
     """Validate Docker and return a supported execution platform, if available."""
@@ -372,12 +448,51 @@ class RetrievalJob:
 
     approach: str
     dataset: Union[str, Path]
-    embedding: Union[str, Path]
+    embedding: Optional[Union[str, Path]]
     dataset_name: str
     embedding_name: str
     image: str
     command: str
     output_dir: Path
+    additional_mounts: dict[str, Path] = field(default_factory=dict)
+
+
+def read_embedding_metadata(embedding_dir, dataset):
+    """Return (quantization level or None, embedding model name) of an embedding."""
+    meta_path = embedding_dir / f"{'d0-' if dataset in JOINT_TO_DATASETS else ''}doc-ir-metadata.yml"
+    with open(meta_path) as f:
+        meta = yaml.safe_load(f)
+
+    quant_level = meta["data"]["test collection"].get("quantization")
+    embedding_model = meta["data"]["embedding model"]["name"]
+    return quant_level, embedding_model
+
+
+def approach_args_suffix(approach_args):
+    """Output directory suffix encoding the extra approach arguments, e.g. '_k_100'."""
+    if not approach_args:
+        return ""
+    arg_suffixes = [
+        ("_".join(arg.split()) if " " in arg else arg).strip("-")
+        for arg in approach_args
+    ]
+    return "_" + "-".join(sorted(arg_suffixes))
+
+
+def fused_runs_name(runs, dataset):
+    """Directory name for the fused runs, e.g. 'model-a_seismic+model-b_int8_seismic'."""
+    run_tags = []
+    for run in runs:
+        if run.name.startswith(LEXICAL_APPROACH):
+            run_tags.append((LEXICAL_EMBEDDING, "", run.name))
+        else:
+            quant_level, embedding_model = read_embedding_metadata(run / ".embedding", dataset)
+            run_tags.append((embedding_model, quant_level or "", run.name))
+
+    return "+".join(
+        f"{model}_{quant}_{name}" if quant else f"{model}_{name}"
+        for model, quant, name in sorted(run_tags)
+    )
 
 
 def build_retrieval_jobs(
@@ -387,10 +502,31 @@ def build_retrieval_jobs(
     approach_to_execution: Mapping[str, Mapping[str, str]],
     output_root: Path,
     is_paired: bool,
-    approach_args: list[str]
+    is_rank_fusion: bool,
+    approach_args: list[str],
 ):
-    """Build deterministic jobs for the dataset/embedding/approach product."""
+    """Build deterministic jobs for the selected approaches.
+
+    Regular approaches run on the dataset/embedding product (or pairs), while
+    rank fusion becomes a single job fusing the passed runs.
+    """
+    if is_rank_fusion:
+        approach = approaches[0]
+        return (
+            _build_rank_fusion_job(
+                approach, datasets[0], embeddings, approach_to_execution[approach], output_root, approach_args
+            ),
+        )
+    return _build_embedding_jobs(
+        approaches, datasets, embeddings, approach_to_execution, output_root, is_paired, approach_args
+    )
+
+
+def _build_embedding_jobs(
+    approaches, datasets, embeddings, approach_to_execution, output_root, is_paired, approach_args
+):
     jobs = []
+    approach_suffix = approach_args_suffix(approach_args)
 
     if is_paired:
         dataset_embedding_pairs = zip(datasets, embeddings)
@@ -404,19 +540,8 @@ def build_retrieval_jobs(
 
         if isinstance(embedding, Path):
             embedding_name = embedding.name
-            meta_path = embedding / "doc" / f"{'d0-' if dataset_name in JOINT_TO_DATASETS else ''}doc-ir-metadata.yml"
-            with open(meta_path) as f:
-                meta = yaml.safe_load(f)
-            test_collection = meta["data"]["test collection"]
-            if "quantization" in test_collection:
-                quant_suffix = f"-{test_collection['quantization']}"
-
-        arg_suffixes = []
-        for arg in approach_args:
-            arg_suffixes.append(("_".join(arg.split()) if " " in arg else arg).strip("-"))
-        approach_suffix = "_" if approach_args else ""
-        approach_suffix += "-".join(sorted(arg_suffixes))
-
+            quant_level, _ = read_embedding_metadata(embedding / "doc", dataset_name)
+            quant_suffix = f"-{quant_level}" if quant_level else ""
 
         for approach in approaches:
             execution = approach_to_execution[approach]
@@ -439,6 +564,24 @@ def build_retrieval_jobs(
                 )
             )
     return tuple(jobs)
+
+
+def _build_rank_fusion_job(approach, dataset, runs, execution, output_root, approach_args):
+    mounts = {f"run{i}": run for i, run in enumerate(runs, start=1)}
+    command = " ".join([execution["command"], *(f"${name}" for name in mounts), *approach_args])
+    fused_name = fused_runs_name(runs, dataset)
+
+    return RetrievalJob(
+        approach=approach,
+        dataset=dataset,
+        embedding=None,
+        dataset_name=dataset,
+        embedding_name=fused_name,
+        image=execution["tag"],
+        command=command,
+        output_dir=output_root / dataset / fused_name / (approach + approach_args_suffix(approach_args)),
+        additional_mounts=mounts,
+    )
 
 
 def execute_retrieval_jobs(
@@ -465,6 +608,8 @@ def execute_retrieval_jobs(
                 job.command,
                 job.dataset,
                 job.embedding,
+                is_rank_fusion_approach(job.approach),
+                job.additional_mounts,
                 job.output_dir,
                 platform=platform,
                 cpus=cpus,
@@ -542,7 +687,7 @@ def report_retrieval_stats(stats, print_message):
     "approach_args",
     type=str,
     multiple=True,
-    help="Extra Arguments to add to the command executed in the container"
+    help="Extra Arguments to add to the command executed in the container",
 )
 def retrieval(
     approaches: list[str],
@@ -553,21 +698,21 @@ def retrieval(
     memory: Optional[str],
     rerun_failed: bool,
     out: str,
-    approach_args: list[str]
+    approach_args: list[str],
 ) -> int:
     all_messages = []
 
     def print_message(message, level):
         all_messages.append((message, level))
         os.system("cls" if os.name == "nt" else "clear") # noqa: S605
-        print(' '.join([sys.argv[0].split('/')[-1]] + sys.argv[1:]))
+        print(" ".join([sys.argv[0].split("/")[-1]] + sys.argv[1:]))
         for message, level in all_messages:
             log_message(message, level)
 
     approaches, dataset, embedding = resolve_retrieval_configuration(
         suite, approaches, dataset, embedding
     )
-    dataset, embedding, is_paired = normalize_retrieval_inputs(dataset, embedding)
+    dataset, embedding, is_paired, is_rank_fusion = normalize_retrieval_inputs(dataset, embedding, approaches)
     if not validate_retrieval_selection(
         approaches, dataset, embedding, print_message
     ):
@@ -581,7 +726,7 @@ def retrieval(
         approaches, platform, embedding, print_message
     )
     jobs = build_retrieval_jobs(
-        approaches, dataset, embedding, approach_to_execution, Path(out), is_paired, approach_args
+        approaches, dataset, embedding, approach_to_execution, Path(out), is_paired, is_rank_fusion, approach_args
     )
     stats, failures = execute_retrieval_jobs(
         jobs, platform, cpus, memory, print_message, rerun_failed
