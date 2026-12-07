@@ -19,6 +19,8 @@ def download_embeddings(embedding: str | Path, dataset: str, tira) -> Path:
             "SFR-Embedding-Mistral",
             "Linq-Embed-Mistral",
             "Octen-Embedding-8B",
+            "Qwen3-Embedding-0.6B",
+            "Qwen3-Embedding-4B",
             "Qwen3-Embedding-8B",
             "speed-embedding-7b-instruct",
         ]
