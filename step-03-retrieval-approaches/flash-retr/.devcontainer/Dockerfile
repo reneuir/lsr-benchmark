@@ -1,8 +1,5 @@
-FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git python3 python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+ARG BASE_IMAGE=ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest
+FROM ${BASE_IMAGE}
 
 COPY requirements.txt requirements-dev.txt /tmp/
 

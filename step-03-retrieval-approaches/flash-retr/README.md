@@ -12,6 +12,25 @@ flash-retr does not return results on CPU-only OpenCL devices (e.g., PoCL), so
 this approach is **not** part of the CI integration workflows, which run on
 GPU-less runners. The maximum retrieval depth is `--k 4096`.
 
+## Base Image
+
+The slow-to-build layer (CUDA toolkit, Python, dependencies) lives in
+`Dockerfile.base`; the runtime `Dockerfile` and `.devcontainer/Dockerfile` only
+add a thin layer on top (`BASE_IMAGE` build argument, default
+`ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest`). Build and push it once
+per flash-retr version, e.g.:
+
+```bash
+V=0.1.1
+docker build -f Dockerfile.base --build-arg FLASH_RETR_VERSION=$V \
+    -t ghcr.io/reneuir/lsr-benchmark/flash-retr-base:$V .
+docker push ghcr.io/reneuir/lsr-benchmark/flash-retr-base:$V
+```
+
+Omit `FLASH_RETR_VERSION` to install the latest release. Select a version for
+the other images with `--build-arg BASE_IMAGE=ghcr.io/reneuir/lsr-benchmark/flash-retr-base:$V`
+(also for `tira-cli code-submission` via `--build-args`).
+
 ## Development
 
 Open this directory in a Dev Container, or build and run it directly:
