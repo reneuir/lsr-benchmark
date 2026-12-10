@@ -237,3 +237,53 @@ def test_retrieval_reports_execution_failures(monkeypatch, tmp_path):
     assert result.exit_code == 1
     assert "dataset lookup failed" in result.output
     assert "retrieval configuration(s) failed" in result.output
+
+
+def _stub_retrieval_pipeline(monkeypatch, calls):
+    retrieval_module = __import__("lsr_benchmark._commands._retrieval", fromlist=["_retrieval"])
+    monkeypatch.setattr(
+        retrieval_module, "verify_docker_installation", lambda: (retrieval_module.FormatMsgType.OK, "")
+    )
+    monkeypatch.setattr(retrieval_module, "docker_supported_target_platform", lambda: "linux/amd64")
+    monkeypatch.setattr(
+        retrieval_module,
+        "get_approach_to_execution",
+        lambda approaches, platform, embedding, print_message: {
+            approach: {"tag": approach, "command": "run"} for approach in approaches
+        },
+    )
+    monkeypatch.setattr(
+        retrieval_module,
+        "run_retrieval_engine",
+        lambda image, command, dataset, embedding, output_dir, **kwargs: calls.append(
+            (image, dataset, embedding, output_dir)
+        ),
+    )
+    monkeypatch.setattr(retrieval_module.os, "system", lambda command: 0)
+
+
+def test_imported_embeddings_run_on_an_ir_datasets_id(monkeypatch, tmp_path):
+    from ._artifact_embeddings import write_sparse_embeddings
+
+    calls = []
+    _stub_retrieval_pipeline(monkeypatch, calls)
+    monkeypatch.setattr("lsr_benchmark._commands._retrieval.load_ir_dataset", lambda dataset: None)
+    embeddings_dir = tmp_path / "some-artifact"
+    write_sparse_embeddings(embeddings_dir, "doc", ["d1"], [{"1": 1.0}], "some/dataset", "some/artifact")
+
+    result = CliRunner().invoke(
+        main,
+        ["retrieval", "lsp", "--dataset", "some/dataset", "--embedding", str(embeddings_dir), "--out", str(tmp_path / "out")],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls == [("lsp", "some/dataset", embeddings_dir, tmp_path / "out" / "some/dataset" / "some-artifact" / "lsp")]
+
+
+def test_unknown_dataset_requires_local_embeddings(tmp_path):
+    result = CliRunner().invoke(
+        main, ["retrieval", "lsp", "--dataset", "some/dataset", "--embedding", "bm25", "--out", str(tmp_path)]
+    )
+
+    assert result.exit_code != 0
+    assert "need local --embedding" in result.output

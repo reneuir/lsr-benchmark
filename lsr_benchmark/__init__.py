@@ -12,6 +12,7 @@ from ._commands._retrieval import retrieval
 from ._commands._embedd import embedd
 from ._commands._download import get_embeddings, download_run
 from ._commands._verify_installation import verify_installation
+from ._commands._artifact import import_embeddings_command
 from ._commands.sisap_io import sisap_to_qrels, sisap_to_trec_run
 from ._commands._modify_data import modify_data, JOINT_TO_DATASETS
 from .datasets import TIRA_DATASET_ID_TO_IR_DATASET_ID, IR_DATASET_TO_TIRA_DATASET, SUPPORTED_IR_DATASETS
@@ -128,6 +129,7 @@ main.command()(embedd)
 main.command()(verify_installation)
 main.add_command(sisap_to_trec_run)
 main.add_command(sisap_to_qrels)
+main.add_command(import_embeddings_command, name="import-embeddings")
 main.command()(modify_data)
 
 if __name__ == '__main__':

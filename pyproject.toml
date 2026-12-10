@@ -41,6 +41,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 sisap = ["h5py"]
+flash = ["flash-retr", "nltk"]
 test = [
     "approvaltests",
     "evaluate",

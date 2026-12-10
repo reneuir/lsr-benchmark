@@ -169,8 +169,13 @@ def run_retrieval_engine(
         if output_dir is not None:
             output_dir.mkdir(parents=True)
             shutil.copytree(execution_dir, output_dir / ".failed")
-        print(msg)
-        raise ValueError(msg)
+        logs = "".join(
+            f"\n--- {name} (last 40 lines) ---\n" + "\n".join((execution_dir / name).read_text(errors="replace").splitlines()[-40:])
+            for name in ("stdout.txt", "stderr.txt")
+            if (execution_dir / name).is_file()
+        )
+        print(msg + logs)
+        raise ValueError(msg + logs)
 
     tag = yaml.safe_load((Path(tmp_dir) / "retrieval-metadata.yml").read_text())["tag"]
 
@@ -215,8 +220,10 @@ def get_approach_to_execution(approaches, platform, embedding, print_message):
     return approach_to_execution
 
 class ChoiceOrPath(click.ParamType):
-    def __init__(self, choices):
+    def __init__(self, choices, lenient=False):
         self.choices = tuple(choices)
+        # lenient: unknown values are returned as plain strings and have to be validated by the caller
+        self.lenient = lenient
 
     def get_metavar(self, param, ctx):
         return f"[{'|'.join(self.choices)}|PATH]"
@@ -228,6 +235,9 @@ class ChoiceOrPath(click.ParamType):
         path = Path(value)
         if path.exists() and path.is_dir():
             return path
+
+        if self.lenient:
+            return value
 
         choices_str = ", ".join([f"'{choice}'" for choice in self.choices])
         self.fail(
@@ -499,6 +509,27 @@ def report_retrieval_stats(stats, print_message):
         )
 
 
+from lsr_benchmark._commands._artifact_embeddings import load_ir_dataset
+
+DATASET_CHOICES = ["all"] + all_datasets() + list(JOINT_TO_DATASETS.keys())
+
+
+def validate_dataset_choices(datasets, embeddings):
+    """Other ir_datasets ids can only be used with local embeddings (e.g. from `import-embeddings`)."""
+    for dataset in datasets:
+        if isinstance(dataset, str) and dataset not in DATASET_CHOICES:
+            if not embeddings or not all(isinstance(e, Path) for e in embeddings):
+                raise click.BadParameter(
+                    f"{dataset!r} is not a benchmark dataset or an existing path "
+                    "(other ir_datasets ids need local --embedding directories).",
+                    param_hint="--dataset",
+                )
+            try:
+                load_ir_dataset(dataset)
+            except ValueError as error:
+                raise click.BadParameter(str(error), param_hint="--dataset") from error
+
+
 @click.argument(
     "approaches",
     type=str,
@@ -518,9 +549,9 @@ def report_retrieval_stats(stats, print_message):
 )
 @click.option(
     "--dataset",
-    type=ChoiceOrPath(["all"] + all_datasets() + list(JOINT_TO_DATASETS.keys())),
+    type=ChoiceOrPath(DATASET_CHOICES, lenient=True),
     multiple=True,
-    help="The datasets to run on.",
+    help="The datasets to run on. With local --embedding directories: any ir_datasets id.",
 )
 @click.option(
     "--embedding",
@@ -568,6 +599,7 @@ def retrieval(
         for message, level in all_messages:
             log_message(message, level)
 
+    validate_dataset_choices(dataset, embedding)
     approaches, dataset, embedding = resolve_retrieval_configuration(
         suite, approaches, dataset, embedding
     )
