@@ -2,11 +2,9 @@
 # flash-retr compiles its CUDA kernels at first use and therefore needs nvcc.
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
 
-ARG FLASH_RETR_VERSION=
-
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip3 install --no-cache-dir --break-system-packages --no-deps ir_datasets ir_measures lsr-benchmark \
-    && pip3 install --no-cache-dir --break-system-packages "flash-retr${FLASH_RETR_VERSION:+==$FLASH_RETR_VERSION}" numpy click tirex-tracker tqdm tira
+    && pip3 install --no-cache-dir --break-system-packages numpy click tirex-tracker tqdm tira

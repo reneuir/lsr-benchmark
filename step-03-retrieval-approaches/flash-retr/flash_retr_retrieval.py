@@ -4,7 +4,6 @@ import tempfile
 from pathlib import Path
 
 import click
-from flash_retr import FlashIndex
 from tirex_tracker import ExportFormat, register_metadata, tracking
 
 import lsr_benchmark
@@ -28,6 +27,9 @@ def build_index(documents, path):
     records = list(to_records(documents))
     if not records:
         raise ValueError("Cannot build an index without documents.")
+
+    from flash_retr import FlashIndex  # not installed in the dev image
+
     return FlashIndex.build(records, path=str(path)), [record["docno"] for record in records]
 
 

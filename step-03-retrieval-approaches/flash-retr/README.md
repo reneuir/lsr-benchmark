@@ -14,22 +14,19 @@ GPU-less runners. The maximum retrieval depth is `--k 4096`.
 
 ## Base Image
 
-The slow-to-build layer (CUDA toolkit, Python, dependencies) lives in
-`Dockerfile.base`; the runtime `Dockerfile` and `.devcontainer/Dockerfile` only
-add a thin layer on top (`BASE_IMAGE` build argument, default
-`ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest`). Build and push it once
-per flash-retr version, e.g.:
+The slow-to-build layer (CUDA toolkit, Python, dependencies except flash-retr)
+lives in `Dockerfile.base`. The runtime `Dockerfile` and
+`.devcontainer/Dockerfile` add a thin layer on top (`BASE_IMAGE` build
+argument, default `ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest`). The
+dev image does not contain flash-retr (the unit tests mock it). The runtime
+image installs it, optionally pinned with `--build-arg FLASH_RETR_VERSION=0.1.1`
+(latest if omitted), so one pushed base serves all flash-retr versions:
 
 ```bash
-V=0.1.1
-docker build -f Dockerfile.base --build-arg FLASH_RETR_VERSION=$V \
-    -t ghcr.io/reneuir/lsr-benchmark/flash-retr-base:$V .
-docker push ghcr.io/reneuir/lsr-benchmark/flash-retr-base:$V
+docker build -f Dockerfile.base -t ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest .
+docker push ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest
+docker build --build-arg FLASH_RETR_VERSION=0.1.1 -t lsr-benchmark-flash-retr .
 ```
-
-Omit `FLASH_RETR_VERSION` to install the latest release. Select a version for
-the other images with `--build-arg BASE_IMAGE=ghcr.io/reneuir/lsr-benchmark/flash-retr-base:$V`
-(also for `tira-cli code-submission` via `--build-args`).
 
 ## Development
 
