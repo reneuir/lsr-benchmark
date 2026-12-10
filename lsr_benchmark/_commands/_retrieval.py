@@ -118,6 +118,14 @@ def _write_joint_metadata(output_dir: Path, dataset_id: str) -> None:
             yaml.safe_dump(meta, f, default_flow_style=False, sort_keys=False)
 
 
+def gpu_device_ids_from_environment():
+    """Forwards a GPU to the container like `tira-cli code-submission` does (NVIDIA_VISIBLE_DEVICES, then CUDA_VISIBLE_DEVICES)."""
+    for variable in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        if os.environ.get(variable):
+            return [os.environ[variable]]
+    return None
+
+
 def run_retrieval_engine(
     docker_image,
     command,
@@ -156,6 +164,7 @@ def run_retrieval_engine(
                 platform=platform or docker_supported_target_platform(),
                 cpu_count=cpus,
                 mem_limit=memory,
+                gpu_device_ids=gpu_device_ids_from_environment(),
             )
         )
 

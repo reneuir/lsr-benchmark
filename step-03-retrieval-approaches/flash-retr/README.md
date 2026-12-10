@@ -72,6 +72,7 @@ Additional options:
 `tira-cli` only gives the container a GPU if `NVIDIA_VISIBLE_DEVICES` is set
 (e.g., `export NVIDIA_VISIBLE_DEVICES=0`); without it the dry-run and the test
 run before an upload fail with `OpenCLError: implementation='opencl' needs pyopencl`.
+The same holds for `lsr-benchmark retrieval` (e.g., `NVIDIA_VISIBLE_DEVICES=0 lsr-benchmark retrieval ...`).
 
 ```bash
 export NVIDIA_VISIBLE_DEVICES=0
