@@ -1,3 +1,4 @@
+# Build: docker build -f Dockerfile.base -t ghcr.io/reneuir/lsr-benchmark/flash-retr-base:latest .
 # Slow-to-build layer (CUDA toolkit, Python, dependencies), pushed to ghcr and reused by the other images.
 # flash-retr compiles its CUDA kernels at first use and therefore needs nvcc.
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
