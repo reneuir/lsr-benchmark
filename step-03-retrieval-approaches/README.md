@@ -10,6 +10,7 @@ Currently, we have 15 retrieval engines that can run lsr retrieval:
 - [bmp](bmp)
 - [duckdb](duckdb)
 - [faiss](faiss)
+- [flash-retr](flash-retr)
 - [ioqp](ioqp)
 - [kannolo](kannolo)
 - [milvus](milvus)
