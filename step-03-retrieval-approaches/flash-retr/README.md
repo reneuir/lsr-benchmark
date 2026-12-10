@@ -12,6 +12,10 @@ flash-retr does not return results on CPU-only OpenCL devices (e.g., PoCL), so
 this approach is **not** part of the CI integration workflows, which run on
 GPU-less runners. The maximum retrieval depth is `--k 4096`.
 
+The `index-metadata.yml` covers building the index **and** the one-time GPU setup
+(CUDA kernel compilation and index upload, i.e. creating the retriever), while
+`retrieval-metadata.yml` covers only the search.
+
 ## Base Image
 
 The slow-to-build layer (CUDA toolkit, Python, dependencies except flash-retr)

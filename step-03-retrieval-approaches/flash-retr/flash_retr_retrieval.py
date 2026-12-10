@@ -33,13 +33,17 @@ def build_index(documents, path):
     return FlashIndex.build(records, path=str(path)), [record["docno"] for record in records]
 
 
-def retrieve(index, doc_ids, queries, k, algorithm="bm", batch_size=1):
+def create_retriever(index, doc_ids, k, algorithm="bm", batch_size=1):
+    """Creates the retriever; this compiles the CUDA kernels and uploads the index to the GPU (one-time setup)."""
     if k < 1:
         raise ValueError("k must be at least 1.")
     if k > MAX_K:
         raise ValueError(f"flash-retr supports at most k={MAX_K}.")
 
-    retriever = index.retriever(num_results=min(k, len(doc_ids)), algorithm=algorithm, max_batch=batch_size)
+    return index.retriever(num_results=min(k, len(doc_ids)), algorithm=algorithm, max_batch=batch_size)
+
+
+def retrieve(retriever, doc_ids, queries):
     results = []
     for ranking in retriever.search(queries):
         results.append(
@@ -77,12 +81,13 @@ def main(dataset, embedding, output, k, batch_size, algorithm):
             export_format=ExportFormat.IR_METADATA,
         ):
             index, doc_ids = build_index(documents, Path(tmp) / "index.flash")
+            retriever = create_retriever(index, doc_ids, k, algorithm, batch_size)
 
         with tracking(
             export_file_path=output / "retrieval-metadata.yml",
             export_format=ExportFormat.IR_METADATA,
         ):
-            results = retrieve(index, doc_ids, queries, k, algorithm, batch_size)
+            results = retrieve(retriever, doc_ids, queries)
 
     with gzip.open(output / "run.txt.gz", "wt") as run_file:
         for query_id, ranking in zip(query_ids, results):
