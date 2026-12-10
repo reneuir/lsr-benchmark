@@ -65,7 +65,12 @@ Additional options:
 
 ## Submission
 
+`tira-cli` only gives the container a GPU if `NVIDIA_VISIBLE_DEVICES` is set
+(e.g., `export NVIDIA_VISIBLE_DEVICES=0`); without it the dry-run and the test
+run before an upload fail with `OpenCLError: implementation='opencl' needs pyopencl`.
+
 ```bash
+export NVIDIA_VISIBLE_DEVICES=0
 tira-cli code-submission \
     --path . \
     --task lsr-benchmark \
@@ -95,4 +100,4 @@ tira-cli code-submission \
 
 The image is built for `linux/amd64` only. The "Publish to TIRA" workflow also
 builds on an arm64 runner, so it is expected to fail there for this approach.
-The test run on the tiny dataset requires GPU access inside the container.
+The test run on the tiny dataset requires GPU access inside the container (see `NVIDIA_VISIBLE_DEVICES` above).
