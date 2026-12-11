@@ -22,6 +22,7 @@ def all_dense_embeddings():
         "e5-mistral-7b-instruct", "SFR-Embedding-Mistral",
         "Linq-Embed-Mistral", "Octen-Embedding-8B", "Qwen3-Embedding-8B",
         "speed-embedding-7b-instruct", "msmarco-bert-base-dot-v5",
+        "Qwen3-Embedding-0.6B", "Qwen3-Embedding-4B",
     ])
 
 def all_datasets():
