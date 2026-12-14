@@ -167,7 +167,7 @@ def load_queries(dataset: str | Path) -> pd.DataFrame:
 )
 @click.option(
     "--retrieval",
-    type=click.Choice(["BM25", "DPH", "PL2", "DIRICHLET_LM", "HIEMSTRA_LM", "TF", "TF_IDF"]),
+    type=click.Choice(["BM25", "DPH", "PL2", "DirichletLM", "Hiemstra_LM", "Tf", "TF_IDF"]),
     required=False,
     default="BM25",
     help="The retrieval model to use.",
