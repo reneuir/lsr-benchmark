@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import gzip
 import shutil
+from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -62,6 +63,29 @@ def write_embedding_metadata(run_paths: list[Path], target_dir: Path) -> None:
                 next_index[meta_type] += 1
 
 
+def read_run_file(path: Path) -> dict[str, dict[str, float]]:
+    """Read a gzipped TREC run file into a {qid: {doc_id: score}} mapping."""
+    run_dict: defaultdict[str, dict[str, float]] = defaultdict(dict)
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            qid, _, doc_id, _, score, *_ = line.split()
+            run_dict[qid][doc_id] = float(score)
+    return dict(run_dict)
+
+
+def load_common_runs(run_paths: list[Path]) -> list[Run]:
+    """Load run files and keep only queries present in all files."""
+    run_dicts = [read_run_file(path / "run.txt.gz") for path in run_paths]
+    common_qids = set.intersection(*(set(d.keys()) for d in run_dicts))
+    if not common_qids:
+        raise ValueError("No common queries found across the provided run files.")
+
+    return [Run({qid: run_dict[qid] for qid in common_qids}) for run_dict in run_dicts]
+
+
 def warm_up_ranx(runs: list[Run], norm: str, method: str) -> None:
     """Fuse tiny runs with the same numba types as `runs`, so ranx's numba
     compilation happens before the measured fusion.
@@ -102,7 +126,7 @@ def main(run_paths, norm, method, output):
     output.mkdir(parents=True, exist_ok=True)
     tag = f"rank-fusion-{norm}_norm-{method}_method"
 
-    runs = [Run.from_file(path / "run.txt.gz") for path in run_paths]
+    runs = load_common_runs(run_paths)
     warm_up_ranx(runs, norm, method)
     retrieval_metadata_path = output / "retrieval-metadata.yml"
     with tracking(
