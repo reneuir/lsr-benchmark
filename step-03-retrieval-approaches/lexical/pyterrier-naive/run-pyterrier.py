@@ -4,7 +4,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 
 import click
 import pandas as pd
@@ -123,23 +123,26 @@ def build_joint_index(index_path: Path, dataset: str) -> Path:
     sub_index_paths = resolve_joint_index_paths(index_path, dataset)
     dataset_id = joint_dataset_id(index_path)
 
-    tira_cache = os.environ.get("TIRA_CACHE")
-    if tira_cache:
-        target_dir = Path(tira_cache) / "extracted_runs" / "lsr-benchmark" / dataset_id / "lexical"
-    else:
-        target_dir = Path(mkdtemp())
+    with TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+        combined_metadata = combine_index_metadata(index_path)
+        with (tmp_path / "doc-ir-metadata.yml").open("w") as f:
+            yaml.safe_dump(combined_metadata, f, sort_keys=False)
 
-    combined_metadata = combine_index_metadata(index_path)
-    with (target_dir / "doc-ir-metadata.yml").open("w") as f:
-        yaml.safe_dump(combined_metadata, f, sort_keys=False)
+        index = pt.terrier.TerrierIndex(tmp_path / "index")
+        behaviour = JOINT_TO_DATASETS[dataset_id]["settings"].doc
+        indexer = index.toks_indexer(meta={"docno": 100})
+        indexer.setProperty("termpipelines", "Stopwords,PorterStemmer")
+        indexer.index(joined_documents(sub_index_paths, behaviour))
 
-    index = pt.terrier.TerrierIndex(target_dir / "index")
-    behaviour = JOINT_TO_DATASETS[dataset_id]["settings"].doc
-    indexer = index.toks_indexer(meta={"docno": 100})
-    indexer.setProperty("termpipelines", "Stopwords,PorterStemmer")
-    indexer.index(joined_documents(sub_index_paths, behaviour))
+        tira_cache = os.environ.get("TIRA_CACHE")
+        if tira_cache:
+            target_dir = Path(tira_cache) / "extracted_runs" / "lsr-benchmark" / dataset_id / "lexical"
+        else:
+            target_dir = Path(mkdtemp())
+
+        shutil.copytree(tmp_path, target_dir, dirs_exist_ok=True)
 
     return target_dir
 
