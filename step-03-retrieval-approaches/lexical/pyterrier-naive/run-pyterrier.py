@@ -119,12 +119,34 @@ def combine_index_metadata(index_path: Path) -> dict:
     return combined_metadata
 
 
+def _chown_to_match(path: Path, reference: Path, created_parents: list[Path]) -> None:
+    if os.geteuid() != 0 or not reference.exists():
+        return
+    ref_stat = reference.stat()
+    uid, gid = ref_stat.st_uid, ref_stat.st_gid
+    if (uid, gid) == (0, 0) or uid == 65534 or gid == 65534:
+        return
+    try:
+        for parent in created_parents:
+            os.chown(parent, uid, gid)
+        os.chown(path, uid, gid)
+        for root, dirs, files in os.walk(path):
+            root_path = Path(root)
+            for name in dirs:
+                os.chown(root_path / name, uid, gid)
+            for name in files:
+                os.chown(root_path / name, uid, gid)
+    except OSError:
+        pass
+
+
 def build_joint_index(index_path: Path, dataset: str) -> Path:
     sub_index_paths = resolve_joint_index_paths(index_path, dataset)
     dataset_id = joint_dataset_id(index_path)
 
     with TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
+        tmp_path = Path(tmp_dir) / "lexical"
+        tmp_path.mkdir()
 
         combined_metadata = combine_index_metadata(index_path)
         with (tmp_path / "doc-ir-metadata.yml").open("w") as f:
@@ -138,11 +160,14 @@ def build_joint_index(index_path: Path, dataset: str) -> Path:
 
         tira_cache = os.environ.get("TIRA_CACHE")
         if tira_cache:
-            target_dir = Path(tira_cache) / "extracted_runs" / "lsr-benchmark" / dataset_id / "lexical"
+            cache_root = Path(tira_cache)
+            target_dir = cache_root / "extracted_runs" / "lsr-benchmark" / dataset_id / "lexical"
+            created_parents = [p for p in target_dir.parents if cache_root in p.parents and not p.exists()]
+            shutil.copytree(tmp_path, target_dir, dirs_exist_ok=True)
+            _chown_to_match(target_dir, cache_root, created_parents)
         else:
             target_dir = Path(mkdtemp())
-
-        shutil.copytree(tmp_path, target_dir, dirs_exist_ok=True)
+            shutil.copytree(tmp_path, target_dir, dirs_exist_ok=True)
 
     return target_dir
 
