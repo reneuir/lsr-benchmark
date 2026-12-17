@@ -37,8 +37,7 @@ def build_index(doc_embeddings, index_type, M, nlists, nprobe, binary):
         raise ValueError("Document embeddings must have at least one dimension.")
 
     if binary:
-        vectors = np.ascontiguousarray(doc_embeddings, dtype=np.bool)
-        vectors = np.packbits(vectors, axis=1)
+        vectors = np.ascontiguousarray(np.packbits(doc_embeddings > 0, axis=1))
     else:
         vectors = np.ascontiguousarray(doc_embeddings, dtype=np.float32)
 
@@ -78,8 +77,7 @@ def retrieve(index, query_ids, query_embeddings, doc_ids, k, index_type, binary)
         return [[] for _ in query_ids]
 
     if binary:
-        vectors = np.ascontiguousarray(query_embeddings, dtype=np.bool)
-        vectors = np.packbits(vectors, axis=1)
+        vectors = np.ascontiguousarray(np.packbits(query_embeddings > 0, axis=1))
     else:
         vectors = np.ascontiguousarray(query_embeddings, dtype=np.float32)
 
@@ -91,9 +89,10 @@ def retrieve(index, query_ids, query_embeddings, doc_ids, k, index_type, binary)
     for query_id, query_scores, query_indices in zip(query_ids, scores, indices):
         ranking = []
         for score, doc_index in zip(query_scores, query_indices):
-            if doc_index < 0 or (index_type in ["IP", "IVF"] and not binary and score <= 0):
+            if doc_index < 0:
                 continue
-            ranking.append((query_id, float(score), doc_ids[doc_index]))
+            score_value = float(index.d - score) if binary else float(score)
+            ranking.append((query_id, score_value, doc_ids[doc_index]))
         results.append(ranking)
     return results
 
