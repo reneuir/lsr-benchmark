@@ -86,7 +86,7 @@ def load_common_runs(run_paths: list[Path]) -> list[Run]:
     return [Run({qid: run_dict[qid] for qid in common_qids}) for run_dict in run_dicts]
 
 
-def warm_up_ranx(runs: list[Run], norm: str, method: str) -> None:
+def warm_up_ranx(runs: list[Run], norm: str, method: str, params: dict | None) -> None:
     """Fuse tiny runs with the same numba types as `runs`, so ranx's numba
     compilation happens before the measured fusion.
 
@@ -98,7 +98,7 @@ def warm_up_ranx(runs: list[Run], norm: str, method: str) -> None:
     for run in runs:
         doc_id_length = run.run._numba_type_.value_type.key_type.count
         tiny_runs.append(Run({"q": {"a" * doc_id_length: 1.0, "b" * doc_id_length: 0.5}}))
-    fuse(runs=tiny_runs, norm=norm, method=method)
+    fuse(runs=tiny_runs, norm=norm, method=method, params=params)
 
 
 @click.command()
@@ -107,12 +107,12 @@ def warm_up_ranx(runs: list[Run], norm: str, method: str) -> None:
     "-n",
     "--norm",
     type=click.Choice(["min-max", "min-max-inverted", "max", "sum", "zmuv", "rank", "borda"]),
-    default="min-max",
+    default=None,
 )
 @click.option(
     "-m",
     "--method",
-    type=click.Choice(["min", "med", "anz", "log_isr", "bordafuse", "condorcet", "max", "sum", "mnz", "isr"]),
+    type=click.Choice(["rrf", "min", "med", "anz", "log_isr", "bordafuse", "condorcet", "max", "sum", "mnz", "isr"]),
     default="min",
 )
 @click.option("--output", type=Path, required=True)
@@ -127,13 +127,16 @@ def main(run_paths, norm, method, output):
     tag = f"rank-fusion-{norm}_norm-{method}_method"
 
     runs = load_common_runs(run_paths)
-    warm_up_ranx(runs, norm, method)
+    params = None
+    if method == "rrf":
+        params = {"k": 60}
+    warm_up_ranx(runs, norm, method, params)
     retrieval_metadata_path = output / "retrieval-metadata.yml"
     with tracking(
         export_file_path=retrieval_metadata_path,
         export_format=ExportFormat.IR_METADATA,
     ):
-        fused = fuse(runs=runs, norm=norm, method=method)
+        fused = fuse(runs=runs, norm=norm, method=method, params=params)
     with open(retrieval_metadata_path) as f:
         metadata[1].append(yaml.safe_load(f))
 
