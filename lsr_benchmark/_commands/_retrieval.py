@@ -313,8 +313,6 @@ def normalize_retrieval_inputs(datasets, embeddings):
                     raise click.UsageError(
                         "A local dataset has to be used in combination with local embeddings! Aborting."
                     )
-        if dataset in JOINT_TO_DATASETS and tuple(embeddings) != (LEXICAL_EMBEDDING,):
-            raise click.UsageError("Joint datasets require a path to the local dataset! Aborting.")
 
     return datasets, embeddings, is_paired
 
