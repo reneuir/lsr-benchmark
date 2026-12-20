@@ -1,4 +1,5 @@
 import os
+import tempfile
 import zipfile
 from glob import glob
 from pathlib import Path
@@ -110,28 +111,41 @@ def _download_from_tira(ir_datasets_id, truth_dataset):
         datasets = ds["datasets"]
 
         out_path = Path(f"{default_tira_cache_dir()}/extracted_datasets/None/{ir_datasets_id}/truth_data")
+        qrels_file = out_path / "qrels.txt"
+        if qrels_file.exists():
+            return out_path
+
         out_path.mkdir(parents=True, exist_ok=True)
         seen = set()
-        with open(out_path / "qrels.txt", "w") as out:
-            for i, ds_id in enumerate(datasets):
-                for line in qrels_lines(ds_id):
-                    query_id, iteration, doc_id, relevance = line.split()
+        fd, tmp_name = tempfile.mkstemp(dir=out_path, prefix=".qrels.txt.", suffix=".tmp", text=True)
+        try:
+            with os.fdopen(fd, "w") as out:
+                for i, ds_id in enumerate(datasets):
+                    for line in qrels_lines(ds_id):
+                        query_id, iteration, doc_id, relevance = line.split()
 
-                    if query_settings == DuplicateBehaviour.PREFIX:
-                        query_id = f"d{i}-{query_id}"
-                    if doc_settings == DuplicateBehaviour.PREFIX:
-                        doc_id = f"d{i}-{doc_id}"
+                        if query_settings == DuplicateBehaviour.PREFIX:
+                            query_id = f"d{i}-{query_id}"
+                        if doc_settings == DuplicateBehaviour.PREFIX:
+                            doc_id = f"d{i}-{doc_id}"
 
-                    key = (query_id, doc_id)
-                    if key in seen:
-                        if DuplicateBehaviour.FAIL in (query_settings, doc_settings):
-                            raise ValueError(
-                                f"Duplicate qrel entry across joined datasets: query={query_id}, doc={doc_id}"
-                            )
-                        continue
+                        key = (query_id, doc_id)
+                        if key in seen:
+                            if DuplicateBehaviour.FAIL in (query_settings, doc_settings):
+                                raise ValueError(
+                                    f"Duplicate qrel entry across joined datasets: query={query_id}, doc={doc_id}"
+                                )
+                            continue
 
-                    seen.add(key)
-                    out.write(f"{query_id} {iteration} {doc_id} {relevance}\n")
+                        seen.add(key)
+                        out.write(f"{query_id} {iteration} {doc_id} {relevance}\n")
+            os.replace(tmp_name, qrels_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            raise
         return out_path
 
     if is_private(ir_datasets_id):

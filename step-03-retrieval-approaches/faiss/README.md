@@ -37,7 +37,7 @@ Additional options:
 - `--index-type` sets the type of index to be used (default `faiss.IndexFlatIP`)
 - `--M` sets parameter for the HNSW Index
 - `--nlists`, `--nprobe` sets parameter for the IVF Index
-- `--binary` sets index to the binary variant of the select type
+- `--binary` sets index to the binary variant of the selected type; FAISS Hamming distances are converted to descending Hamming similarities (`dimension - distance`) for TREC run scoring
 
 ## Submission
 

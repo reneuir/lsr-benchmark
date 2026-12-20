@@ -1,16 +1,10 @@
 import gzip
 from contextlib import nullcontext
 
+import faiss_retrieval
 import numpy as np
 import pytest
-
-import faiss_retrieval
-from faiss_retrieval import (
-    build_index,
-    determine_dimension,
-    retrieve,
-    to_dense_matrix,
-)
+from faiss_retrieval import build_index, determine_dimension, retrieve, to_dense_matrix
 
 
 def test_sparse_embeddings_are_converted_to_dense_float32_matrix():
@@ -59,17 +53,18 @@ def test_retrieve_handles_multiple_queries_and_k_larger_than_corpus():
     index = build_index(documents, "IP", None, None, None, None)
     results = retrieve(index, ["q1", "q2"], queries, doc_ids, k=10, index_type="IP", binary=False)
 
-    assert [[result[2] for result in ranking] for ranking in results] == [["d1"], ["d2"]]
+    assert [[result[2] for result in ranking] for ranking in results] == [["d1", "d2"], ["d2", "d1"]]
 
 
-def test_retrieve_omits_non_positive_scores_for_flat_ip():
+def test_retrieve_keeps_non_positive_scores_for_flat_ip():
     documents = np.array([[0.0, 1.0], [-1.0, 0.0]], dtype=np.float32)
     queries = np.array([[1.0, 0.0]], dtype=np.float32)
 
     index = build_index(documents, "IP", None, None, None, None)
     results = retrieve(index, ["q1"], queries, ["d1", "d2"], k=2, index_type="IP", binary=False)
 
-    assert results == [[]]
+    assert [result[2] for result in results[0]] == ["d1", "d2"]
+    assert [result[1] for result in results[0]] == pytest.approx([0.0, -1.0])
 
 
 def test_retrieve_rejects_non_positive_k():
@@ -151,11 +146,11 @@ def test_build_index_ivf_scores_are_raw_inner_products_not_cosine_normalized():
     index = build_index(documents, "IVF", None, nlists=1, nprobe=1, binary=False)
     results = retrieve(index, ["q1"], queries, doc_ids, k=2, index_type="IVF", binary=False)
 
-    assert [result[2] for result in results[0]] == ["d1"]
-    assert results[0][0][1] == pytest.approx(2.0)
+    assert [result[2] for result in results[0]] == ["d1", "d2"]
+    assert [result[1] for result in results[0]] == pytest.approx([2.0, 0.0])
 
 
-def test_retrieve_omits_non_positive_scores_for_ivf():
+def test_retrieve_keeps_non_positive_scores_for_ivf():
     doc_ids = ["d1", "d2"]
     documents = np.array([[0.0, 1.0], [-1.0, 0.0]], dtype=np.float32)
     queries = np.array([[1.0, 0.0]], dtype=np.float32)
@@ -163,7 +158,8 @@ def test_retrieve_omits_non_positive_scores_for_ivf():
     index = build_index(documents, "IVF", None, nlists=1, nprobe=1, binary=False)
     results = retrieve(index, ["q1"], queries, doc_ids, k=2, index_type="IVF", binary=False)
 
-    assert results == [[]]
+    assert [result[2] for result in results[0]] == ["d1", "d2"]
+    assert [result[1] for result in results[0]] == pytest.approx([0.0, -1.0])
 
 
 def test_build_index_and_retrieve_support_binary_vectors_with_ip():
@@ -182,7 +178,7 @@ def test_build_index_and_retrieve_support_binary_vectors_with_ip():
     results = retrieve(index, ["q1"], queries, doc_ids, k=3, index_type="IP", binary=True)
 
     assert [result[2] for result in results[0]] == ["d1", "d2", "d3"]
-    assert [result[1] for result in results[0]] == pytest.approx([0.0, 1.0, 8.0])
+    assert [result[1] for result in results[0]] == pytest.approx([8.0, 7.0, 0.0])
 
 
 def test_build_index_and_retrieve_support_binary_vectors_with_hnsw():
@@ -201,7 +197,7 @@ def test_build_index_and_retrieve_support_binary_vectors_with_hnsw():
     results = retrieve(index, ["q1"], queries, doc_ids, k=3, index_type="HNSW", binary=True)
 
     assert [result[2] for result in results[0]] == ["d1", "d2", "d3"]
-    assert [result[1] for result in results[0]] == pytest.approx([0.0, 1.0, 8.0])
+    assert [result[1] for result in results[0]] == pytest.approx([8.0, 7.0, 0.0])
 
 
 def test_build_index_and_retrieve_support_binary_vectors_with_ivf():
@@ -221,7 +217,32 @@ def test_build_index_and_retrieve_support_binary_vectors_with_ivf():
 
     assert index.nprobe == 1
     assert [result[2] for result in results[0]] == ["d1", "d2", "d3"]
-    assert [result[1] for result in results[0]] == pytest.approx([0.0, 1.0, 8.0])
+    assert [result[1] for result in results[0]] == pytest.approx([8.0, 7.0, 0.0])
+
+
+def test_build_index_and_retrieve_support_bipolar_binary_vectors():
+    doc_ids = ["d1", "d2", "d3"]
+    documents = np.array(
+        [
+            [1, -1, 1, -1, 1, -1, 1, -1],
+            [1, -1, -1, -1, 1, -1, 1, -1],
+            [-1, 1, -1, 1, -1, 1, -1, 1],
+        ],
+        dtype=np.float32,
+    )
+    queries = np.array([[1, -1, 1, -1, 1, -1, 1, -1]], dtype=np.float32)
+
+    binary_index = build_index(documents, "IP", None, None, None, True)
+    binary_results = retrieve(binary_index, ["q1"], queries, doc_ids, k=3, index_type="IP", binary=True)
+
+    assert [result[2] for result in binary_results[0]] == ["d1", "d2", "d3"]
+    assert [result[1] for result in binary_results[0]] == pytest.approx([8.0, 7.0, 0.0])
+
+    ip_index = build_index(documents, "IP", None, None, None, False)
+    ip_results = retrieve(ip_index, ["q1"], queries, doc_ids, k=3, index_type="IP", binary=False)
+
+    assert [result[2] for result in ip_results[0]] == [result[2] for result in binary_results[0]]
+    assert [result[1] for result in ip_results[0]] == pytest.approx([8.0, 6.0, -8.0])
 
 
 def test_main_writes_a_trec_run(monkeypatch, tmp_path):
@@ -255,4 +276,4 @@ def test_main_writes_a_trec_run(monkeypatch, tmp_path):
     )
 
     with gzip.open(tmp_path / "run.txt.gz", "rt") as run_file:
-        assert run_file.read().strip() == "q1 Q0 d1 1 1.0 faiss"
+        assert run_file.read().strip() == "q1 Q0 d1 1 1.0 faiss\nq1 Q0 d2 2 0.0 faiss"

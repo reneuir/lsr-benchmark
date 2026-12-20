@@ -261,30 +261,55 @@ def perform_embedding_join(dataset: str, embedding: str, tira: Client, tira_dir:
     return emb_result_path
 
 
+DEFAULT_INT8_QUANT_RANGE = 99.9
+
+
 def perform_quantization(
     embedding_path: Path,
-    precision: Literal["fp16", "int8", "uint8", "ternary", "binary"],
-    quant_range: int | None,
+    precision: Literal["fp16", "int8", "ternary", "binary"],
+    quant_range: float | None,
     keep_dtype: bool,
     dataset: str,
     embedding: str,
     tira_dir: str,
+    quantize_queries: bool = False,
 ) -> Path:
-    range_suffix = f"-{quant_range}" if quant_range and precision.endswith("int8") else ""
-    keep_suffix = "-original_dtype" if keep_dtype else ""
-    emb_result_path = Path(
-        f"{tira_dir}/extracted_runs/lsr-benchmark/{dataset}-{precision}{range_suffix}{keep_suffix}/{embedding}"
+    if quant_range is not None and not (0 < quant_range <= 100):
+        raise ValueError(f"quant_range must be in (0, 100], got {quant_range!r}.")
+
+    effective_range = DEFAULT_INT8_QUANT_RANGE if quant_range is None else float(quant_range)
+    use_custom_range_suffix = (
+        precision == "int8" and quant_range is not None and effective_range != DEFAULT_INT8_QUANT_RANGE
     )
+    range_suffix = f"-{effective_range:g}" if use_custom_range_suffix else ""
+    keep_suffix = "-original_dtype" if keep_dtype else ""
+    query_suffix = "-quantized_queries" if quantize_queries else ""
+    variant = f"{dataset}-{precision}{range_suffix}{keep_suffix}{query_suffix}"
+    emb_result_path = Path(f"{tira_dir}/extracted_runs/lsr-benchmark/{variant}/{embedding}")
 
     if emb_result_path.exists():
         return emb_result_path
 
+    scale: np.float32 | None = None
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / "doc").mkdir(parents=True, exist_ok=True)
         (tmp / "query").mkdir(exist_ok=True)
         for directory in ["doc", "query"]:
             dirPath = f"{directory}/{directory}-embeddings.npz"
+            if dataset in JOINT_TO_DATASETS:
+                nmb_of_datasets = len(JOINT_TO_DATASETS[dataset]["datasets"])
+                meta_files = [f"d{i}-{directory}-ir-metadata.yml" for i in range(nmb_of_datasets)]
+            else:
+                meta_files = [f"{directory}-ir-metadata.yml"]
+
+            if directory == "query" and not quantize_queries:
+                shutil.copy(embedding_path / dirPath, tmp / dirPath)
+                shutil.copy(embedding_path / directory / f"{directory}-ids.txt", tmp / directory)
+                for file in meta_files:
+                    shutil.copy(embedding_path / directory / file, tmp / directory / file)
+                continue
+
             with np.load(embedding_path / dirPath) as npz:
                 data = npz["data"]
                 indices = npz["indices"]
@@ -295,34 +320,23 @@ def perform_quantization(
             if precision == "fp16":
                 data = data.astype(np.float16)
 
-            if precision.endswith("int8"):
-                n = len(indptr) - 1
-                d = indptr[1] - indptr[0]
-                data = data.reshape(n, d)
+            if precision == "int8":
+                if scale is None:
+                    if data.size == 0:
+                        max_abs = 0.0
+                    elif effective_range >= 100:
+                        max_abs = max(abs(float(data.min())), abs(float(data.max())))
+                    else:
+                        max_abs = float(np.percentile(np.abs(data), effective_range))
+                    scale = np.float32(max_abs / 127.0) if max_abs > 0 else np.float32(1.0)
 
-                if quant_range:
-                    min = np.percentile(data, 100 - quant_range, axis=0)
-                    max = np.percentile(data, quant_range, axis=0)
-                else:
-                    min = np.min(data, axis=0)
-                    max = np.max(data, axis=0)
-
-                scale = (max - min) / 255
-                scale = np.where(scale == 0, 1, scale)
-
-                data = np.clip(np.floor((data - min) / scale), 0, 255)
-                data = data.flatten()
-
-                if precision == "uint8":
-                    data = data.astype(np.uint8)
-                elif precision == "int8":
-                    data = (data - 128).astype(np.int8)
+                data = np.clip(np.round(data.astype(np.float32, copy=False) / scale), -127, 127).astype(np.int8)
 
             if precision == "ternary":
                 data = np.sign(data).astype(np.int8)
 
             if precision == "binary":
-                data = (data > 0).astype(np.int8)
+                data = np.where(data > 0, 1, -1).astype(np.int8)
 
             if keep_dtype:
                 data = data.astype(original_dtype)
@@ -330,15 +344,12 @@ def perform_quantization(
             np.savez_compressed(tmp / dirPath, data=data, indices=indices, indptr=indptr)
             shutil.copy(embedding_path / directory / f"{directory}-ids.txt", tmp / directory)
 
-            if dataset in JOINT_TO_DATASETS:
-                nmb_of_datasets = len(JOINT_TO_DATASETS[dataset]["datasets"])
-                meta_files = [f"d{i}-{directory}-ir-metadata.yml" for i in range(nmb_of_datasets)]
-            else:
-                meta_files = [f"{directory}-ir-metadata.yml"]
             for file in meta_files:
                 with open(embedding_path / directory / file, "r") as f:
                     meta = yaml.safe_load(f)
                 meta["data"]["test collection"]["quantization"] = precision
+                if precision == "int8":
+                    meta["data"]["test collection"]["quantization range"] = effective_range
                 if keep_dtype:
                     meta["data"]["test collection"]["original datatype"] = True
                 with open(tmp / directory / file, "w") as f:
@@ -363,15 +374,26 @@ def perform_quantization(
 @click.option(
     "-q",
     "--quantization",
-    type=click.Choice(["fp16", "int8", "uint8", "ternary", "binary", "all"]),
+    type=click.Choice(["fp16", "int8", "ternary", "binary", "all"]),
     multiple=True,
     help="Number of bits to quantize data to",
 )
 @click.option(
-    "-r", "--quant-range", type=int, help="Percentage of values to include while quantizing to avoid outliers"
+    "-r",
+    "--quant-range",
+    type=float,
+    help="Percentile of absolute doc values for int8 scaling (default: 99.9; use 100 for exact max).",
 )
 @click.option(
     "-k", "--keep-dtype", type=bool, is_flag=True, help="Whether to keep the original datatype after quantizing."
+)
+@click.option(
+    "-Q",
+    "--quantize-queries",
+    type=bool,
+    is_flag=True,
+    default=False,
+    help="Also quantize query embeddings (reusing document scale for int8); queries remain unquantized by default.",
 )
 def modify_data(
     datasets: list[str],
@@ -379,8 +401,9 @@ def modify_data(
     join_corpora: bool,
     join_embeddings: bool,
     quantization: list[str],
-    quant_range: int | None,
+    quant_range: float | None,
     keep_dtype: bool,
+    quantize_queries: bool,
 ) -> int:
     if not join_corpora and not join_embeddings and not quantization:
         raise click.UsageError("No modification chosen! Aborting.")
@@ -399,7 +422,7 @@ def modify_data(
     if "all" in embedding:
         embedding = all_embeddings() + list(all_dense_embeddings())
     if "all" in quantization:
-        quantization = ["fp16", "int8", "uint8", "ternary", "binary"]
+        quantization = ["fp16", "int8", "ternary", "binary"]
 
     created_dataset_dirs = []
     created_embedding_dirs = []
@@ -424,7 +447,16 @@ def modify_data(
 
                 for level in quantization:
                     created_embedding_dirs.append(
-                        perform_quantization(emb_path, level, quant_range, keep_dtype, dataset, emb, tira_dir)
+                        perform_quantization(
+                            emb_path,
+                            level,
+                            quant_range,
+                            keep_dtype,
+                            dataset,
+                            emb,
+                            tira_dir,
+                            quantize_queries=quantize_queries,
+                        )
                     )
 
     click.echo("\nFollowing paths have been created:")
